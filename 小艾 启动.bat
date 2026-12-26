@@ -20,6 +20,8 @@ if not errorlevel 1 ( start "xiaoai" python "%~dp0xiaoai.pyw" & exit /b )
 rem 3) 已配置的 Strata 自带 runtime python
 set "SR="
 for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "try{{(Get-Content -Raw -Encoding UTF8 '%~dp0settings.json'|ConvertFrom-Json).strata_control.root}}catch{{}}" 2^>nul`) do set "SR=%%P"
+if defined SR if exist "%SR%\runtime\python\pythonw.exe" ( start "xiaoai" "%SR%\runtime\python\pythonw.exe" "%~dp0xiaoai.pyw" & exit /b )
+if defined SR if exist "%SR%\runtime\python\python.exe" ( start "xiaoai" "%SR%\runtime\python\python.exe" "%~dp0xiaoai.pyw" & exit /b )
 if defined SR if exist "%SR%\runtime\pythonw.exe" ( start "xiaoai" "%SR%\runtime\pythonw.exe" "%~dp0xiaoai.pyw" & exit /b )
 if defined SR if exist "%SR%\runtime\python.exe" ( start "xiaoai" "%SR%\runtime\python.exe" "%~dp0xiaoai.pyw" & exit /b )
 

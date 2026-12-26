@@ -173,8 +173,9 @@ class WorkflowStore:
         return {"ok": True, "active": wid, "active_name": found["name"]}
 
     def _convert_ui(self, obj) -> dict:
-        if not self.comfy.alive():
-            raise WorkflowError("ComfyUI 未运行，无法读取节点定义自动转换界面工作流；请先拉起 ComfyUI 或在 ComfyUI 里导出 API 格式")
+        if not self.comfy.alive(force_probe=True):
+            raise WorkflowError(f"ComfyUI 未运行（{self.comfy.base}），无法读取节点定义自动转换界面工作流；"
+                                "请先拉起 ComfyUI 或在 ComfyUI 里导出 API 格式")
         try:
             return ui_to_api(unwrap_workflow(obj), self.comfy.object_info)
         except WorkflowConvertError as e:

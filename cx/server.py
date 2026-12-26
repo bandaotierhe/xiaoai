@@ -59,9 +59,12 @@ class App:
         if need_strata and found.get("strata"):
             info = found["strata"][0]
             s.set("strata_control.root", info["path"])
-            if info.get("base"):
-                s.set("strata_control.base", info["base"])
-                s.set("llm.base", info["base"].rstrip("/") + "/v1")
+            base = info.get("base")
+            if not base and info.get("layout") == "portable" and info.get("port"):
+                base = f"http://127.0.0.1:{info['port']}"
+            if base:
+                s.set("strata_control.base", base)
+                s.set("llm.base", base.rstrip("/") + "/v1")
             changed = True
             notes.append(f"Strata 目录 {info['path']}")
         if need_comfy and found.get("comfy"):
@@ -100,6 +103,8 @@ class App:
             "strata": {
                 "root": str(s.get("strata_control.root") or ""), "base": self.llm.control,
                 "valid": si["ok"], "launch": si["launch"], "python": si["python"],
+                "layout": si.get("layout", ""), "launcher": si.get("launcher", ""),
+                "port": si.get("port", 0),
                 "selected": si.get("selected", ""), "profiles": si.get("profiles", 0),
                 "alive": llm_alive, "error": "；".join(si.get("errors") or []),
                 "note": si.get("note", ""),
@@ -120,8 +125,8 @@ class App:
     def check_setup(self, payload: dict) -> dict:
         si = discover.inspect_strata(payload.get("strata_root") or "")
         ci = discover.inspect_comfy(payload.get("comfy_root") or "")
-        sb = _norm_base(payload.get("strata_base"), "http://127.0.0.1:18080")
-        cb = _norm_base(payload.get("comfy_base"), "http://127.0.0.1:8188")
+        sb = _strata_base(si, payload.get("strata_base"))
+        cb = _comfy_base(ci, payload.get("comfy_base"))
         alive_s = _ping(sb + "/health")
         alive_c = _ping(cb + "/system_stats")
         return {"ok": bool(si["ok"] and ci["ok"]), "strata": {**si, "base": sb, "alive": alive_s},
@@ -135,8 +140,8 @@ class App:
         ci = discover.inspect_comfy(payload.get("comfy_root") or "")
         if not ci["ok"]:
             return {"ok": False, "error": "ComfyUI 目录不可用：" + ("；".join(ci.get("errors") or []) or "无效目录")}
-        sb = _norm_base(payload.get("strata_base"), "http://127.0.0.1:18080")
-        cb = _norm_base(payload.get("comfy_base"), "http://127.0.0.1:8188")
+        sb = _strata_base(si, payload.get("strata_base"))
+        cb = _comfy_base(ci, payload.get("comfy_base"))
         raw = copy.deepcopy(s.raw)
         raw.setdefault("strata_control", {})["root"] = si["path"]
         raw["strata_control"]["base"] = sb
@@ -160,22 +165,41 @@ class App:
         return {"ok": True, **discover.detect_all(what)}
 
     def pick_folder(self, title: str = "选择目录") -> dict:
-        """在运行小艾的这台电脑上弹系统文件夹选择框（Windows PowerShell WinForms）。"""
+        """在运行小艾的这台电脑上弹系统文件夹选择框（Windows PowerShell WinForms）。
+
+        用一个隐藏的 TopMost 归属窗体当 owner，让选择框显示在小艾页面/浏览器之上，
+        避免后台进程弹框时被前台窗口挡住。
+        """
         if os.name != "nt":
             return {"ok": False, "error": "图形选择目录只支持 Windows，请手动填写路径"}
         ps = shutil.which("powershell") or "powershell"
         fd, tmp = tempfile.mkstemp(prefix="xiaoai_dir_", suffix=".txt")
         os.close(fd)
         safe_title = str(title or "选择目录").replace("'", "''")
-        script = (
-            "Add-Type -AssemblyName System.Windows.Forms;"
-            "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
-            + f"$d.Description = '{safe_title}';"
-            + "$d.ShowNewFolderButton = $false;"
-            + "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {"
-            + f"  [IO.File]::WriteAllText('{tmp}', $d.SelectedPath, [Text.Encoding]::UTF8)"
-            + "}"
-        )
+        script = ";".join([
+            "Add-Type -AssemblyName System.Windows.Forms",
+            "Add-Type -AssemblyName System.Drawing",
+            "$owner = New-Object System.Windows.Forms.Form",
+            "$owner.Text = 'xiaoai-browse'",
+            "$owner.TopMost = $true",
+            "$owner.ShowInTaskbar = $false",
+            "$owner.FormBorderStyle = 'None'",
+            "$owner.StartPosition = 'Manual'",
+            "$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds",
+            "$owner.Size = New-Object System.Drawing.Size(1, 1)",
+            "$owner.Location = New-Object System.Drawing.Point([int]($b.Left + $b.Width / 2), [int]($b.Top + $b.Height / 2))",
+            "$owner.Opacity = 0.01",
+            "$owner.Show()",
+            "$owner.Activate()",
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog",
+            f"$d.Description = '{safe_title}'",
+            "$d.ShowNewFolderButton = $false",
+            "$r = $d.ShowDialog($owner)",
+            "$owner.Close()",
+            "if ($r -eq [System.Windows.Forms.DialogResult]::OK) {",
+            f"  [IO.File]::WriteAllText('{tmp}', $d.SelectedPath, [Text.Encoding]::UTF8)",
+            "}",
+        ])
         try:
             subprocess.run([ps, "-NoProfile", "-STA", "-Command", script], capture_output=True,
                            timeout=300, creationflags=NO_WINDOW)
@@ -199,6 +223,35 @@ class App:
                          "slg": self.s.get("moss.slg"),
                          "workflow": self.s.get("moss.workflow", "builtin")},
                 "server": self.s.get("server", {}), "version": __import__("cx").__version__}
+
+
+def _strata_base(si: dict, raw) -> str:
+    """Strata 服务地址。Strata-T8 默认跟随它自己配置的端口（手动启动/界面里看到的就是这个），
+    避免小艾在另一个端口再拉起一份模型；手动运行中的 T8 也会自动接上。"""
+    portable = si.get("layout") == "portable"
+    cfg_port = si.get("port") if portable and isinstance(si.get("port"), int) else None
+    default = f"http://127.0.0.1:{cfg_port}" if cfg_port else "http://127.0.0.1:18080"
+    sb = _norm_base(raw, default)
+    if cfg_port:
+        cfg_base = f"http://127.0.0.1:{cfg_port}"
+        if (not str(raw or "").strip() or sb == "http://127.0.0.1:18080"
+                or (cfg_base != sb and _ping(cfg_base + "/health") and not _ping(sb + "/health"))):
+            sb = cfg_base
+    return sb
+
+
+def _comfy_base(ci: dict, raw) -> str:
+    """ComfyUI 服务地址；默认端口不通时跟随本机正在运行的 ComfyUI（整合包/启动器可能自己选了端口，如 8288）。"""
+    sb = _norm_base(raw, "http://127.0.0.1:8188")
+    if _ping(sb + "/system_stats"):
+        return sb
+    if not ci.get("ok"):
+        return sb
+    for info in discover.running_comfy():
+        base = str(info.get("base") or "").rstrip("/")
+        if base and base != sb and _ping(base + "/system_stats"):
+            return base
+    return sb
 
 
 def _norm_base(v, default: str) -> str:

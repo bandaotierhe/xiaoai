@@ -13,6 +13,7 @@ Strata 提供的控制端点（见 serve/server.py）：
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 import threading
 import time
 
+from . import discover
 from . import webutil as w
 from . import winproc as wp
 
@@ -97,13 +99,16 @@ class Strata:
         rows = self.models()
         row = rows[0] if rows else {}
         limit = (row.get("limit") or {})
+        meta = (row.get("meta") or {})
         status = (row.get("status") or {})
+        ctx = (limit.get("context") or row.get("context_length") or row.get("max_model_len")
+               or (meta.get("n_ctx") if isinstance(meta, dict) else None))
         return {
             "endpoint": self.base,
             "alive": bool(rows),
             "model": row.get("id") or "—",
             "loaded": status.get("value") == "loaded",
-            "context": limit.get("context") or row.get("context_length"),
+            "context": ctx,
             "vision": "image" in ((row.get("architecture") or {}).get("input_modalities") or []),
             "tools": self.native_tools,
             "vram": vram_mib(),
@@ -111,9 +116,14 @@ class Strata:
 
     # ---------- 模型列表与切换 ----------
     def selected_profile(self) -> str:
-        """Strata 启动器当前选中的模型档案 id（用户自己双击启动时也是它）。"""
+        """Strata 启动器当前选中的模型（用户自己双击启动时也是它）。"""
+        root = self.strata_root
+        if root is None:
+            return ""
+        if discover.is_portable_strata(root):
+            return str(discover.portable_state(root).get("model") or "")
         try:
-            return str(json.loads((self.strata_root / "selected-model.json").read_text(encoding="utf-8")).get("profile") or "")
+            return str(json.loads((root / "selected-model.json").read_text(encoding="utf-8")).get("profile") or "")
         except (OSError, json.JSONDecodeError, AttributeError, TypeError):
             return ""
 
@@ -121,7 +131,10 @@ class Strata:
         """本机 Strata 可选模型：启动器的模型档案（切换要用档案 id）+ 不在档案里的已载模型。"""
         root = self.strata_root
         profs: list = []
-        if root is not None:
+        if root is not None and discover.is_portable_strata(root):
+            profs = [{"id": m["id"], "title": m.get("title") or m["id"], "state": m.get("state", "就绪")}
+                     for m in discover.portable_model_configs(root)]
+        elif root is not None:
             try:
                 sys.path.insert(0, str(root))
                 from tools.model_profiles import available_profiles          # noqa: PLC0415
@@ -158,7 +171,8 @@ class Strata:
         with self._switching_lock():
             root = self.strata_root
             if root is None:
-                return {"ok": False, "error": "找不到 Strata 包根目录（launch.py 不在旁边），无法切换"}
+                return {"ok": False, "error": "找不到 Strata 包根目录（launch.py / portable.py 不在旁边），无法切换"}
+            portable = discover.is_portable_strata(root)
             if not self.alive():
                 target = (target or "").strip() or self.selected_profile()
                 if not target:
@@ -168,10 +182,12 @@ class Strata:
             current = self.model_state()
             if current and self._same_model(current, target):
                 return {"ok": True, "restarted": False, "note": "当前已是这个模型，不用重启"}
+            selected = self._profile_for(root, target)
+            if portable and not selected:
+                return {"ok": False, "error": f"Strata-T8 里没有找到这个模型的运行配置：{target or '（空）'}"}
             pid = self._server_pid()
             if pid:
                 self._terminate(pid)
-            selected = self._profile_for(root, target)
             self._set_selected(root, selected)
             return self._start_strata(root, selected, wait_s, note="换模型中，Strata 正在重新加载")
 
@@ -180,8 +196,8 @@ class Strata:
 
     def _bundled_python(self, root: Path) -> str | None:
         """Strata 自带的 runtime python（它的 tools 依赖只在这个解释器里齐）。"""
-        for name in ("python.exe",):
-            p = root / "runtime" / name
+        for rel in (("runtime", "python", "python.exe"), ("runtime", "python.exe")):
+            p = root.joinpath(*rel)
             if p.is_file():
                 return str(p)
         return None
@@ -210,8 +226,15 @@ class Strata:
         return rows
 
     def _profile_for(self, root: Path, target: str) -> str:
-        """目标模型名 → Strata 档案 id。档案的 title 或 id 与目标一致（忽略大小写）即命中；
-        找不到时把目标原样交给 Strata 的 profile_id() 校验。"""
+        """目标模型名 → 启动器里的选择（经典版是档案 id，Strata-T8 是 strata-*.json 文件名）。
+        经典版找不到时把目标原样交给 Strata 的 profile_id() 校验；T8 找不到返回空。"""
+        if discover.is_portable_strata(root):
+            low = target.strip().lower()
+            for m in discover.portable_model_configs(root):
+                names = {str(m["id"]).lower(), Path(m["file"]).stem.lower(), str(m["file"]).lower()}
+                if low in names:
+                    return str(m["file"])
+            return ""
         rows = {}
         try:
             sys.path.insert(0, str(root))
@@ -228,7 +251,18 @@ class Strata:
         return target
 
     def _set_selected(self, root: Path, selected: str) -> None:
-        """写回 Strata 启动器的选择，这样用户自己双击启动也是这个模型。"""
+        """写回启动器的选择，这样用户自己双击启动也是这个模型。"""
+        if discover.is_portable_strata(root):
+            state_path = root / "portable-settings.json"
+            try:
+                data = json.loads(state_path.read_text(encoding="utf-8-sig"))
+                if not isinstance(data, dict):
+                    data = {}
+                data["portable_config"] = Path(selected).name
+                state_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            except (OSError, ValueError):
+                pass
+            return
         try:
             (root / "selected-model.json").write_text(json.dumps({"profile": selected}, ensure_ascii=False), encoding="utf-8")
         except OSError:
@@ -271,6 +305,8 @@ class Strata:
 
     def _start_strata(self, root: Path, selected: str, wait_s: int, note: str = "") -> dict:
         """启动 Strata（模型文件都已就绪，通常 30~60 秒）并等 /health 应答。"""
+        if discover.is_portable_strata(root):
+            return self._start_portable(root, selected, wait_s, note)
         selected = str(selected or "").strip() or self.selected_profile()
         if not selected:
             rows = self.model_catalog()
@@ -291,6 +327,94 @@ class Strata:
                         "model": self.model_state()}
             time.sleep(2)
         return {"ok": False, "error": f"等 Strata 启动超时（{wait_s}s）：模型文件可能正在准备，看 Strata 控制台",
+                "pid": getattr(self._strata_proc, "pid", None)}
+
+    def _portable_server_entry(self, root: Path, cfg_path: Path) -> Path | None:
+        """Strata-T8 的服务入口：普通版 serve/server.py，新版 shape 运行时用 portable_modern_server.py。"""
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            cfg = {}
+        rel = (("tools", "portable_modern_server.py")
+               if isinstance(cfg, dict) and cfg.get("t8_runtime") else ("serve", "server.py"))
+        entry = root.joinpath(*rel)
+        return entry if entry.is_file() else None
+
+    def _start_portable(self, root: Path, selected: str, wait_s: int, note: str = "") -> dict:
+        """启动 Strata-T8 便携版的服务进程（等价于它自己 portable.py start 最后拉起的那条命令），不带控制台窗口。"""
+        cfg = self._profile_for(root, selected)
+        cur = str(discover.portable_state(root).get("config") or "")
+        if not cfg:
+            cfg = cur
+        if not cfg:
+            cfgs = discover.portable_model_configs(root)
+            cfg = str(cfgs[0]["file"]) if cfgs else ""
+        if not cfg:
+            return {"ok": False, "error": "Strata-T8 里没有可用的模型配置（strata-*.json）"}
+        if cfg != cur:
+            self._set_selected(root, cfg)
+        port_s = self.control.rsplit(":", 1)[-1]
+        port = int(port_s) if port_s.isdigit() else None
+        cfg_port = discover.portable_state(root).get("port")
+        if port and isinstance(cfg_port, int) and cfg_port != port:
+            # 手动从 START-HERE.bat 启动的 T8 用配置端口；别在另一个端口再拉一份（会重复吃显存）
+            try:
+                info = w.get_json(f"http://127.0.0.1:{cfg_port}/health", self.headers(), timeout=2)
+                if isinstance(info, dict) and info.get("service") == "strata":
+                    return {"ok": False, "error": f"Strata-T8 已在 {cfg_port} 端口运行；请把小艾里的 Strata 服务地址改成 "
+                                                   f"http://127.0.0.1:{cfg_port} 并保存，避免重复加载模型"}
+            except w.HttpError:
+                pass
+        python = self._bundled_python(root) or sys.executable
+        env = os.environ.copy()
+        for key in ("PYTHONHOME", "PYTHONPATH"):
+            env.pop(key, None)
+        env["PYTHONNOUSERSITE"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        cfg_path = root / cfg
+        entry = self._portable_server_entry(root, cfg_path)
+        if entry is not None:
+            # 直接起 T8 的服务进程（与 portable.py start 最终执行的是同一条命令）。
+            # 不走 portable.py start：它在驱动/硬件指纹变化时会静默重跑 setup，可能改动用户的
+            # strata-*.json（例如把已开的视觉关掉）；小艾只负责启动，不改 Strata 的配置。
+            args = [python, "-X", "utf8", "-u", str(entry), "--engine", "strata", "--config", str(cfg_path),
+                    "--port", str(port if port is not None else (cfg_port or 8080))]
+        else:
+            args = [python, "-X", "utf8", "-u", str(root / "portable.py"), "start", "--no-browser"]
+            if port is not None:
+                args += ["--port", str(port)]
+        log_path = root / "logs" / "xiaoai-portable.log"
+        log_file = None
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_file = open(log_path, "ab")                 # noqa: SIM115
+        except OSError:
+            log_path = None
+        try:
+            self._strata_proc = subprocess.Popen(args, cwd=str(root), env=env, stdin=subprocess.DEVNULL,
+                                                 stdout=log_file or subprocess.DEVNULL,
+                                                 stderr=log_file or subprocess.DEVNULL,
+                                                 creationflags=NO_WINDOW)
+        except OSError as e:
+            return {"ok": False, "error": f"启动 Strata-T8 失败：{e}"}
+        finally:
+            if log_file is not None:
+                try:
+                    log_file.close()
+                except OSError:
+                    pass
+        deadline = time.time() + wait_s
+        while time.time() < deadline:
+            if self.alive():
+                return {"ok": True, "restarted": True, "note": note or "Strata-T8 已启动",
+                        "model": self.model_state()}
+            rc = self._strata_proc.poll()
+            if rc is not None:
+                tail = f"，看日志 {log_path}" if log_path else ""
+                return {"ok": False, "error": f"Strata-T8 启动失败（退出码 {rc}）{tail}"}
+            time.sleep(2)
+        tail = f"，看日志 {log_path}" if log_path else ""
+        return {"ok": False, "error": f"等 Strata-T8 启动超时（{wait_s}s）：模型可能还在加载{tail}",
                 "pid": getattr(self._strata_proc, "pid", None)}
 
     def _switching_lock(self):
@@ -359,20 +483,31 @@ class Strata:
             return {"method": "none", "ok": True, "freed_mib": 0, "vram": vram_mib(),
                     "note": "对话模型当前没加载，本来就没占显存"}
         sleep_err = ""
-        if self.st.get("strata_control.gpu_sleep", True):
+        tried_sleep = False
+        if self.st.get("strata_control.gpu_sleep", True) and self._gpu_sleep_supported():
+            tried_sleep = True
             got = self._release_by_sleep(before, confirm_s)
             if got.get("ok"):
                 return got
             sleep_err = str(got.get("error") or "GPU 休眠没生效")
         if not self.st.get("strata_control.sleep_fallback_unload", True):
             return {"method": "none", "ok": False, "freed_mib": _freed_mib(before), "vram": vram_mib(),
-                    "error": sleep_err or "GPU 休眠没生效（已关闭卸载兜底）"}
+                    "error": sleep_err or "GPU 休眠不可用（已关闭卸载兜底）"}
         out = self._release_by_unload(before, confirm_s)
-        if sleep_err:
+        if tried_sleep and sleep_err:
             out["sleep_error"] = sleep_err
             if out.get("ok"):
                 out["note"] = f"GPU 休眠没生效（{sleep_err}），已改用卸载兜底"
         return out
+
+    def _gpu_sleep_supported(self) -> bool:
+        """Strata 是否支持 /v1/gpu/sleep（经典版可选功能；Strata-T8 没有该端点，直接走卸载）。"""
+        try:
+            info = w.get_json(f"{self.control}/v1/status", self.headers(), timeout=6)
+        except w.HttpError:
+            return False
+        sleep = info.get("gpu_sleep") if isinstance(info, dict) else None
+        return isinstance(sleep, dict) and bool(sleep.get("supported"))
 
     def _release_by_sleep(self, before, confirm_s: float) -> dict:
         """POST /v1/gpu/sleep（异步 202）+ 轮询 /v1/status 的 gpu_sleep，睡着或明确失败才收手。"""

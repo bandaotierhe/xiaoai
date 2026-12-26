@@ -34,36 +34,114 @@ def _clean_path(v) -> Path | None:
         return None
 
 
+def _read_json_dict(path: Path) -> dict | None:
+    """读 JSON 对象；不存在/坏文件/不是对象都返回 None。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def is_portable_strata(p: Path) -> bool:
+    """是不是 Strata-T8 便携版目录（portable.py + portable-settings.json）。"""
+    try:
+        return (p / "portable.py").is_file() and (p / "portable-settings.json").is_file()
+    except OSError:
+        return False
+
+
+def portable_model_configs(p: Path) -> list[dict]:
+    """Strata-T8 已装模型：根目录下每个可运行的 strata-*.json 一份运行配置。"""
+    rows: list[dict] = []
+    try:
+        cfgs = sorted(p.glob("strata-*.json"))
+    except OSError:
+        return rows
+    for cfg in cfgs:
+        if cfg.name.endswith(".shared-settings.json"):
+            continue
+        data = _read_json_dict(cfg)
+        if not data or not isinstance(data.get("args"), list) or not data.get("args"):
+            continue
+        mid = str(data.get("model_name") or cfg.stem).strip() or cfg.stem
+        rows.append({"id": mid, "title": mid, "file": cfg.name, "state": "就绪"})
+    return rows
+
+
+def portable_state(p: Path) -> dict:
+    """Strata-T8 当前状态：选中的运行配置（strata-*.json）、模型 id、配置端口。"""
+    state = _read_json_dict(p / "portable-settings.json") or {}
+    name = str(state.get("portable_config") or "").strip()
+    valid = (name.startswith("strata-") and name.endswith(".json") and "/" not in name
+             and "\\" not in name and ":" not in name)
+    cfgs = portable_model_configs(p)
+    if not valid or not (p / name).is_file():
+        name = cfgs[0]["file"] if cfgs else ""
+    if not name:
+        return {"config": "", "model": "", "port": 8080}
+    cfg = _read_json_dict(p / name) or {}
+    model = str(cfg.get("model_name") or Path(name).stem)
+    port = cfg.get("port")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        port = 8080
+    return {"config": name, "model": model, "port": port}
+
+
 def inspect_strata(v) -> dict:
-    """检查一个目录是不是 Strata 安装目录（看 launch.py / runtime / profiles）。"""
+    r"""检查一个目录是不是 Strata 安装目录。
+
+    同时兼容两种布局：
+    - 经典版：launch.py + profiles/ + selected-model.json（如 D:\Strata）
+    - Strata-T8 便携版：portable.py + portable-settings.json + runtime/python/python.exe
+    """
     p = _clean_path(v)
     info = {"path": str(p) if p else "", "ok": False, "launch": False, "python": "",
-            "selected": "", "profiles": 0, "errors": []}
+            "selected": "", "profiles": 0, "errors": [], "layout": "", "launcher": ""}
     if p is None:
         info["errors"].append("没有填写目录")
         return info
     if not p.is_dir():
         info["errors"].append("目录不存在")
         return info
-    launch = p / "launch.py"
-    info["launch"] = launch.is_file()
+    portable = is_portable_strata(p)
+    classic = (p / "launch.py").is_file()
+    info["layout"] = "portable" if portable else ("classic" if classic else "")
+    info["launcher"] = "portable.py" if portable else ("launch.py" if classic else "")
+    info["launch"] = bool(portable or classic)
     if not info["launch"]:
-        info["errors"].append("目录里没有 launch.py，不像 Strata 安装目录")
-    for py in (p / "runtime" / "python.exe", p / "runtime" / "bin" / "python3"):
+        info["errors"].append("目录里没有 launch.py 或 portable.py，不像 Strata 安装目录")
+    py_rels = (("runtime", "python", "python.exe"), ("runtime", "python.exe"),
+               ("runtime", "python", "python3"), ("runtime", "bin", "python3"))
+    for rel in py_rels:
+        py = p.joinpath(*rel)
         if py.is_file():
             info["python"] = str(py)
             break
-    try:
-        sel = json.loads((p / "selected-model.json").read_text(encoding="utf-8"))
-        info["selected"] = str(sel.get("profile") or "")
-    except (OSError, ValueError, AttributeError):
-        pass
-    pdir = p / "profiles"
-    if pdir.is_dir():
-        info["profiles"] = len(list(pdir.glob("*.json")))
-    info["ok"] = bool(info["launch"])
-    if info["ok"] and not info["selected"] and info["profiles"]:
-        info["note"] = "未选模型档案，启动时自动用第一个"
+    if portable:
+        info["ok"] = bool(info["launch"])
+        st = portable_state(p)
+        info["selected"] = st["model"]
+        info["profiles"] = len(portable_model_configs(p))
+        info["config"] = st["config"]
+        info["port"] = st["port"]
+        if info["ok"] and not info["config"]:
+            info["ok"] = False
+            info["errors"].append("Strata-T8 目录里没有模型运行配置（strata-*.json），请先用它自己的界面导入模型")
+        elif not info["python"]:
+            info["note"] = "没找到 Strata-T8 自带的 runtime Python（runtime\\python\\python.exe）"
+    else:
+        try:
+            sel = json.loads((p / "selected-model.json").read_text(encoding="utf-8"))
+            info["selected"] = str(sel.get("profile") or "")
+        except (OSError, ValueError, AttributeError):
+            pass
+        pdir = p / "profiles"
+        if pdir.is_dir():
+            info["profiles"] = len(list(pdir.glob("*.json")))
+        info["ok"] = bool(info["launch"])
+        if info["ok"] and not info["selected"] and info["profiles"]:
+            info["note"] = "未选模型档案，启动时自动用第一个"
     return info
 
 
@@ -117,6 +195,8 @@ def inspect_comfy(v) -> dict:
 
 def looks_like_strata(p: Path) -> bool:
     try:
+        if is_portable_strata(p):
+            return True
         return (p / "launch.py").is_file() and ((p / "profiles").is_dir() or (p / "serve").is_dir()
                                                  or (p / "strata.json").is_file())
     except OSError:
@@ -152,12 +232,15 @@ def _process_command_lines() -> list[str]:
     if os.name != "nt":
         try:
             out = subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True, timeout=8).stdout
-            return [l for l in out.splitlines() if "launch.py" in l or "main.py" in l]
+            return [l for l in out.splitlines()
+                    if "launch.py" in l or "portable.py" in l or "serve/server.py" in l
+                    or "portable_modern_server.py" in l or "main.py" in l]
         except Exception:                                            # noqa: BLE001
             return []
     exe = shutil.which("powershell") or "powershell"
     script = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
-              "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'launch\\.py|main\\.py' } | "
+              "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'launch\\.py|portable\\.py|"
+              "serve[\\\\/]server\\.py|portable_modern_server\\.py|main\\.py' } | "
               "ForEach-Object { $_.CommandLine }")
     try:
         out = subprocess.run([exe, "-NoProfile", "-Command", script], capture_output=True, text=True,
@@ -167,21 +250,105 @@ def _process_command_lines() -> list[str]:
         return []
 
 
+def _launcher_root(tokens: list[str], idx: int, tok: str) -> Path | None:
+    """从 launcher 参数定位 Strata 根目录；相对路径时按解释器位置反推。"""
+    as_path = Path(tok)
+    if as_path.is_file():
+        return as_path.resolve().parent
+    for t in tokens[:idx]:
+        low = t.lower().replace("\\", "/")
+        if not low.endswith(("python.exe", "pythonw.exe", "/python", "/python3")):
+            continue
+        exe = Path(t)
+        if not exe.is_file():
+            continue
+        rp = exe.resolve()
+        if rp.parent.name.lower() == "python" and rp.parent.parent.name.lower() == "runtime":
+            return rp.parent.parent.parent
+        if rp.parent.name.lower() == "runtime":
+            return rp.parent.parent
+    return None
+
+
+def _comfy_main_from_running(tokens: list[str], tok: str) -> Path | None:
+    """从进程命令行定位 ComfyUI 的 main.py。
+
+    很多整合包（如 Mie 的 NB 启动器）用相对路径 `main.py` 启动（工作目录是 ComfyUI 目录），
+    xiaoai 的当前目录里找不到它，需要按解释器位置反推安装目录。
+    """
+    try:
+        direct = Path(tok)
+        if direct.is_file():
+            return direct.resolve()
+    except OSError:
+        pass
+    for t in tokens:
+        low = t.lower().replace("\\", "/")
+        if not low.endswith(("python.exe", "pythonw.exe", "/python", "/python3")):
+            continue
+        exe = Path(t)
+        try:
+            if not exe.is_file():
+                continue
+            base = exe.resolve().parent
+        except OSError:
+            continue
+        cands: list[Path] = []
+        if base.name.lower() in ("python_embeded", "venv", ".venv"):
+            root = base.parent
+            cands += [root / "ComfyUI" / "main.py", root / "main.py"]
+        cands += [base / "main.py", base / "ComfyUI" / "main.py",
+                  base.parent / "ComfyUI" / "main.py", base.parent / "main.py"]
+        for cand in cands:
+            try:
+                if cand.is_file():
+                    return cand.resolve()
+            except OSError:
+                continue
+    return None
+
+
 def _from_running() -> tuple[list[dict], list[dict]]:
     strata, comfy = [], []
     for line in _process_command_lines():
         tokens = _tokenize_cmdline(line)
-        for tok in tokens:
+        for i, tok in enumerate(tokens):
             low = tok.lower().replace("\\", "/")
-            if low.endswith("launch.py") and Path(tok).is_file():
-                p = Path(tok).resolve().parent
-                info = inspect_strata(p)
+            if low.endswith("portable.py"):
+                action = tokens[i + 1].lower() if i + 1 < len(tokens) and not tokens[i + 1].startswith("-") else "start"
+                if action != "start":                    # settings 等辅助命令不是模型服务
+                    continue
+                root = _launcher_root(tokens, i, tok)
+                if root is None:
+                    continue
+                info = inspect_strata(root)
+                if info["ok"]:
+                    port = _port_from_args(tokens, int(info.get("port") or 8080))
+                    info.update(running=True, port=port, base=f"http://127.0.0.1:{port}")
+                    strata.append(info)
+            elif low.endswith("launch.py"):
+                root = _launcher_root(tokens, i, tok)
+                if root is None:
+                    continue
+                info = inspect_strata(root)
                 if info["ok"]:
                     port = _port_from_args(tokens, 18080)
                     info.update(running=True, port=port, base=f"http://127.0.0.1:{port}")
                     strata.append(info)
-            elif low.endswith("main.py") and Path(tok).is_file():
-                main = Path(tok).resolve()
+            elif low.endswith(("serve/server.py", "portable_modern_server.py")):
+                ctx_path = Path(tok)
+                if not ctx_path.is_file():
+                    continue
+                root = ctx_path.resolve().parents[1]
+                info = inspect_strata(root)
+                if info["ok"]:
+                    port = _port_from_args(tokens, int(info.get("port") or (8080 if info.get("layout") == "portable" else 18080)))
+                    info.update(running=True, port=port, base=f"http://127.0.0.1:{port}")
+                    strata.append(info)
+            elif low.endswith("main.py"):
+                main = _comfy_main_from_running(tokens, tok)
+                if main is None:
+                    continue
                 if not ((main.parent / "comfy").is_dir() or (main.parent / "folder_paths.py").is_file()
                         or (main.parent / "server.py").is_file()):
                     continue
@@ -199,6 +366,14 @@ def _from_running() -> tuple[list[dict], list[dict]]:
                     info.update(running=True, port=port, base=f"http://127.0.0.1:{port}")
                     comfy.append(info)
     return strata, comfy
+
+
+def running_comfy() -> list[dict]:
+    """只扫描正在运行的 ComfyUI 进程，返回其有效目录、端口与 base 地址（不扫盘）。"""
+    try:
+        return _from_running()[1]
+    except Exception:                                                # noqa: BLE001
+        return []
 
 
 def _drive_roots() -> list[Path]:

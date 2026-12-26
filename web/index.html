@@ -109,7 +109,7 @@
       <section class="mset">
         <h4>对话模型 · Strata</h4>
         <div class="mrow">
-          <input id="setStrataDir" placeholder="Strata 安装目录（含 launch.py），例如 D:\Strata_Windows_">
+          <input id="setStrataDir" placeholder="Strata 安装目录（含 launch.py 或 Strata-T8 便携版的 portable.py），例如 D:\Strata 或 D:\Strata-T8">
           <button id="browseStrata">浏览…</button>
           <button id="detectStrata">自动检测</button>
         </div>
@@ -128,7 +128,7 @@
         <div class="mhint" id="comfyHint"></div>
         <label class="mlabel">服务地址 <input id="setComfyBase" placeholder="http://127.0.0.1:8188"></label>
       </section>
-      <div class="mhint">ComfyUI 的 Python 与 main.py 会从目录自动推算（便携包 / 整合包 / 仓库版均可）；特殊安装可在 settings.json 的 comfyui.python / comfyui.main 里手动指定。</div>
+      <div class="mhint">ComfyUI 的 Python 与 main.py 会从目录自动推算（便携包 / 整合包 / 仓库版均可）；特殊安装可在 settings.json 的 comfyui.python / comfyui.main 里手动指定。Strata 同时支持经典版（launch.py）与 Strata-T8 便携版（portable.py）。</div>
       <div class="mmsg" id="setupMsg"></div>
     </div>
     <div class="mfoot">

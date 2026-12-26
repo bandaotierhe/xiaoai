@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
+from . import discover
 from . import webutil as w
 from . import winproc as wp
 
@@ -41,6 +42,7 @@ class ComfyUI:
         self._lock = threading.Lock()
         self._node_cache: dict = {}
         self._object_info_cache: dict = {}
+        self._base_probe_at = 0.0
         self.reconfigure()
         from .workflows import WorkflowStore                 # noqa: PLC0415
         self.workflows = WorkflowStore(st, self)
@@ -49,6 +51,7 @@ class ComfyUI:
         """从 settings 重新读取地址与 ComfyUI 目录/解释器/main.py（保存设置后调用）。"""
         st = self.st
         self.base = str(st.get("comfyui.base", "http://127.0.0.1:8188") or "http://127.0.0.1:8188").rstrip("/")
+        self._base_probe_at = 0.0
         self._resolve_paths()
         if hasattr(self, "_node_cache"):
             self._node_cache.clear()
@@ -95,12 +98,40 @@ class ComfyUI:
         return bool(self.main is not None and self.main.is_file())
 
     # ---------- 探活与进程 ----------
-    def alive(self) -> bool:
+    @staticmethod
+    def _probe_alive(base: str) -> bool:
         try:
-            info = w.get_json(f"{self.base}/system_stats", timeout=4)
+            info = w.get_json(f"{base}/system_stats", timeout=4)
             return isinstance(info, dict) and ("system" in info or "devices" in info)
         except w.HttpError:
             return False
+
+    def alive(self, force_probe: bool = False) -> bool:
+        """ComfyUI 是否在线。
+
+        配置的地址不通时，顺手检查本机正在运行的 ComfyUI 进程（如整合包启动器自己选了 8288），
+        自动切到它的端口并写回 settings.json，避免用户自己开着的 ComfyUI 被当成未运行。
+        """
+        if self._probe_alive(self.base):
+            return True
+        now = time.time()
+        if not force_probe and now - self._base_probe_at < 15:
+            return False
+        self._base_probe_at = now
+        for info in discover.running_comfy():
+            base = str(info.get("base") or "").rstrip("/")
+            if not base or base == self.base:
+                continue
+            if self._probe_alive(base):
+                print(f"[cx] 发现运行中的 ComfyUI：{base}（原配置 {self.base}），已自动切换", flush=True)
+                self.base = base
+                try:
+                    self.st.set("comfyui.base", base)
+                    self.st.save()
+                except OSError:
+                    pass
+                return True
+        return False
 
     def state(self) -> dict:
         ok = self.alive()
@@ -117,7 +148,7 @@ class ComfyUI:
         }
 
     def start(self, timeout_s: float | None = None) -> dict:
-        if self.alive():
+        if self.alive(force_probe=True):
             return {"started": False, "alive": True, "note": "已有 ComfyUI 在跑，直接复用"}
         with self._lock:
             if self._proc and self._proc.poll() is None:

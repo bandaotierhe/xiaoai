@@ -27,8 +27,8 @@
 
 1. **Windows 10/11**（启动脚本是 `.bat`；其他系统可以手动 `python xiaoai.pyw`）
 2. **Python 3.10+**（任意官方 Python 即可，小艾只用标准库，零第三方依赖）
-   - 没装 Python 也行：设置好 Strata 目录后，「小艾 启动.bat」会回退使用 Strata 自带的 `runtime\python.exe`
-3. **已装好的 Strata**：目录里有 `launch.py`（如 `Strata_Windows_`），可以正常加载对话模型
+   - 没装 Python 也行：设置好 Strata 目录后，「小艾 启动.bat」会回退使用 Strata 自带的 `runtime\python.exe`（Strata-T8 便携版是 `runtime\python\python.exe`）
+3. **已装好的 Strata**：经典版（目录里有 `launch.py`，如 `D:\Strata`）或 **Strata-T8 便携版**（目录里有 `portable.py` 和 `portable-settings.json`，如 `D:\Strata-T8`）均可
 4. **已装好的 ComfyUI**：官方版 / 便携包 / 整合包都行（目录里有 `main.py`）
    - 默认工作流按 MOSS-Image 配置（UNETLoader + Qwen3.5 文本编码器 + KSampler + SLG）；如果你的 ComfyUI 没有 MOSS 权重，可用自定义工作流换成自己的模型，或在 `settings.json` 的 `moss.*` 里改权重/参数
 
@@ -57,8 +57,8 @@
 |---|---|
 | `server.host` / `server.port` | 默认 `127.0.0.1:8686`；改成 `0.0.0.0` 可给局域网同事/手机连（打开目录、弹目录框这类本机操作仍只允许 127.0.0.1） |
 | `server.open_browser` | 启动后是否自动打开浏览器 |
-| `strata_control.root` | Strata 安装目录（含 `launch.py`）；界面「设置」里选择 |
-| `strata_control.base` | Strata 服务地址，默认 `http://127.0.0.1:18080`；`llm.base` 会同步为 `<base>/v1` |
+| `strata_control.root` | Strata 安装目录：经典版含 `launch.py`，Strata-T8 便携版含 `portable.py` + `portable-settings.json`；界面「设置」里选择 |
+| `strata_control.base` | Strata 服务地址，经典版默认 `http://127.0.0.1:18080`；Strata-T8 会跟随其配置端口（通常是 `8080`）；`llm.base` 会同步为 `<base>/v1` |
 | `strata_control.auto_start` | 小艾启动时 Strata 没在跑是否自动拉起 |
 | `strata_control.gpu_sleep` | 出图前优先用 `/v1/gpu/sleep` 让位 |
 | `strata_control.sleep_fallback_unload` | GPU 休眠失败时自动退回 `/v1/unload`（默认开） |
@@ -138,7 +138,7 @@ selftest.py                自检并写报告
 
 ## 常见问题
 
-- **自动检测找不到目录**：在「设置」点「浏览…」直接选目录；Strata 目录要含 `launch.py`，ComfyUI 目录要含 `main.py`
+- **自动检测找不到目录**：在「设置」点「浏览…」直接选目录；Strata 经典版目录要含 `launch.py`，Strata-T8 便携版要含 `portable.py`，ComfyUI 目录要含 `main.py`
 - **端口被占用**：改 `settings.json` 的 `server.port`；服务地址不是默认的 18080/8188 时在「设置」里改地址
 - **Strata 没启动**：聊天时小艾会自动拉起（`strata_control.auto_start`），首次加载模型需要等一会
 - **ComfyUI 起不来**：看 `logs/comfyui.log`；也可以自己手动启动 ComfyUI，小艾发现端口在线会直接用

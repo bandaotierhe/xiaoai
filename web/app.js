@@ -491,10 +491,14 @@ function updateSetupBadge(j) {
 function setupBits(item, kind) {
   const bits = [];
   if (kind === "strata") {
-    if (item.launch) bits.push("launch.py ✓");
+    if (item.launch) {
+      const launcher = item.launcher || (item.layout === "portable" ? "portable.py" : "launch.py");
+      bits.push(launcher + " ✓");
+    }
+    if (item.layout === "portable") bits.push("Strata-T8 便携版");
     if (item.python) bits.push("runtime Python ✓");
-    if (item.selected) bits.push("当前模型" + item.selected);
-    if (item.profiles) bits.push(item.profiles + " 个模型档案");
+    if (item.selected) bits.push("当前模型 " + item.selected);
+    if (item.profiles) bits.push(item.profiles + (item.layout === "portable" ? " 个模型配置" : " 个模型档案"));
   } else {
     if (item.main) bits.push("main.py ✓");
     if (item.python) bits.push("Python ✓");
@@ -586,13 +590,16 @@ function renderSetupCheck(item, kind) {
   const box = $(kind === "strata" ? "#strataHint" : "#comfyHint");
   renderHint(box, {
     root: item.path, valid: item.ok, errors: item.errors, python: item.python, selected: item.selected,
-    profiles: item.profiles, main: item.main, layout: item.layout, alive: item.alive, note: item.note,
+    profiles: item.profiles, layout: item.layout, launcher: item.launcher,
+    main: item.main, alive: item.alive, note: item.note,
   }, kind);
 }
 async function checkSetup() {
   setSetupMsg("检测中…");
   try {
     const j = await postWf("/api/setup/check", setupPayload());
+    if (j.strata && j.strata.base) $("#setStrataBase").value = j.strata.base;
+    if (j.comfy && j.comfy.base) $("#setComfyBase").value = j.comfy.base;
     renderSetupCheck(j.strata || {}, "strata");
     renderSetupCheck(j.comfy || {}, "comfy");
     if (j.ok) {
@@ -714,7 +721,7 @@ $("#setupCheck").onclick = checkSetup;
 $("#setupSave").onclick = saveSetup;
 $("#detectStrata").onclick = () => detectSetup("strata");
 $("#detectComfy").onclick = () => detectSetup("comfy");
-$("#browseStrata").onclick = () => browseFor("#setStrataDir", "strata", "选择 Strata 安装目录（含 launch.py）");
+$("#browseStrata").onclick = () => browseFor("#setStrataDir", "strata", "选择 Strata 安装目录（含 launch.py 或 portable.py）");
 $("#browseComfy").onclick = () => browseFor("#setComfyDir", "comfy", "选择 ComfyUI 安装目录（含 main.py）");
 $("#lightbox").onclick = () => $("#lightbox").className = "lightbox";
 addEventListener("keydown", e => {
