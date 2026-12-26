@@ -1,0 +1,93 @@
+{
+  "brand": {
+    "name": "小艾",
+    "mark": "艾",
+    "tagline": "本地开源模型驱动的企业智能助理",
+    "accent": "#2FB39A"
+  },
+  "llm": {
+    "base": "http://127.0.0.1:18080/v1",
+    "api_key": "",
+    "model": "auto",
+    "temperature": 0.6,
+    "max_tokens": 4096,
+    "timeout_s": 600
+  },
+  "strata_control": {
+    "base": "http://127.0.0.1:18080",
+    "root": "",
+    "auto_start": true,
+    "start_timeout_s": 300,
+    "gpu_sleep": true,
+    "stop_with_app": true,
+    "sleep_fallback_unload": true,
+    "sleep_before_draw": true,
+    "wake_after_draw": true,
+    "wait_after_sleep_s": 3,
+    "wait_after_wake_s": 2
+  },
+  "comfyui": {
+    "base": "http://127.0.0.1:8188",
+    "root": "",
+    "python": "",
+    "main": "",
+    "extra_args": [
+      "--windows-standalone-build",
+      "--disable-auto-launch"
+    ],
+    "autostart": true,
+    "stop_with_app": true,
+    "start_timeout_s": 300,
+    "free_vram_after_draw": true,
+    "keep_alive": true
+  },
+  "moss": {
+    "workflow": "builtin",
+    "workflows_dir": "workflows",
+    "unet": "",
+    "clip": "",
+    "clip_type": "moss_image",
+    "vae": "auto",
+    "vae_candidates": [
+      "flux2-vae_small.safetensors",
+      "flux2HDRVAEWorksWith_fp32.safetensors",
+      "ae.safetensors"
+    ],
+    "steps": 40,
+    "cfg": 3.0,
+    "shift": 5.0,
+    "sampler_name": "euler",
+    "scheduler": "simple",
+    "slg": true,
+    "slg_single_layers": "22",
+    "slg_double_layers": "",
+    "slg_start_percent": 0.0,
+    "slg_end_percent": 0.6,
+    "width": 1024,
+    "height": 1024,
+    "negative": "worst quality, bad anatomy, extra fingers, watermark, text artifact, jpeg artifact, lowres",
+    "timeout_s": 900
+  },
+  "ppt": {
+    "theme": "xiaoai",
+    "company": "小艾",
+    "footer": "小艾 · 本地开源模型生成",
+    "auto_illustrate": true
+  },
+  "agent": {
+    "max_tool_rounds": 4,
+    "use_native_tools": true,
+    "vision": true
+  },
+  "paths": {
+    "outputs": "data/outputs",
+    "uploads": "data/uploads",
+    "sessions": "data/sessions",
+    "logs": "logs"
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8686,
+    "open_browser": true
+  }
+}

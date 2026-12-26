@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小艾 · 本地智能助理</title>
+<link rel="stylesheet" href="/web/style.css">
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="mark">艾</div>
+      <div class="bt"><b id="brandName">小艾</b><span>本地开源模型 · 智能助理</span></div>
+    </div>
+    <button class="newconv" id="newConv">＋ 新对话</button>
+    <nav class="convs" id="convs"></nav>
+    <div class="railfoot">
+      <button class="capbtn" id="setupBtn" title="选择 Strata / ComfyUI 安装目录与服务地址">设置 <em id="setupDot">…</em></button>
+      <button class="capbtn" id="wfBtn" title="选择出图用的 ComfyUI 工作流（内置或自定义）">出图工作流 <em id="wfNow">内置</em></button>
+      <button class="capbtn" id="capBtn">能力状态 <em id="capScore">—</em></button>
+      <button class="capbtn killbtn" id="killBtn" title="停掉小艾、ComfyUI、Strata 并释放显存">关闭小艾后台</button>
+      <div class="chip modelchip" title="Strata 的 OpenAI 兼容服务"><i class="dot" id="dLlm"></i>
+        <select id="modelSel" title="切换对话模型（切换要重启模型，约半分钟）"><option value="">对话模型</option></select></div>
+      <div class="chip" title="ComfyUI 出图服务"><i class="dot" id="dComfy"></i>出图服务</div>
+      <div class="vram"><div class="bar"><i id="vramBar"></i></div><span id="vramTxt">显存 —</span></div>
+    </div>
+  </aside>
+
+  <main>
+    <header>
+      <div class="htitle" id="chatTitle">新对话</div>
+      <div class="htools">
+        <button class="ftoggle" id="filesBtn" title="展开/收起本对话生成的全部文件">会话文件 <em id="fileCount">0</em></button></div>
+    </header>
+
+    <div class="workspace">
+      <div class="chatcol">
+        <section class="stream" id="stream">
+          <div class="welcome" id="welcome">
+            <h1>我是小艾</h1>
+            <p>这台机器上的对话、出图、做 PPT 全部由本地开源模型完成，<b>不联网、不出这台电脑</b>。<br>
+               显存只有一张卡，需要画图时我会自己让位、画完再回来。</p>
+            <div class="asks">
+              <button>给一家做本地部署的公司写份智能客服方案，配一页示意图</button>
+              <button>画一张 16:9 的海报：赛博雨夜里的便利店，霓虹招牌写着"小艾"</button>
+              <button>把"本地模型做客服的可行性"做成 6 页 PPT</button>
+              <button>拖一张图进来，让我反推出图提示词</button>
+            </div>
+          </div>
+        </section>
+
+        <div class="capdrawer" id="capPanel">
+          <div class="caphead"><b>能力状态</b><span>这是可行性验证的实时结论</span><button id="capClose">×</button></div>
+          <div class="caplist" id="capList"></div>
+          <div class="capfoot"><button id="startComfy">拉起 ComfyUI</button><button id="wakeLlm">唤醒对话模型</button><button id="reload">重新检测</button></div>
+        </div>
+
+        <div class="capdrawer wfdrawer" id="wfPanel">
+          <div class="caphead"><b>出图工作流</b><span>draw_image 用当前选中的工作流；默认是内置 MOSS-Image 固定版式</span><button id="wfClose">×</button></div>
+          <div class="wflist" id="wfList"></div>
+          <div class="wfimport">
+            <label class="filebtn">上传工作流 JSON<input type="file" id="wfFile" accept=".json,application/json" hidden></label>
+            <span class="wfsep">或从 ComfyUI 导入</span>
+            <select id="wfComfySel"><option value="">（读取中…）</option></select>
+            <button id="wfImportBtn">导入</button>
+            <button id="wfOpenDir">打开工作流目录</button>
+          </div>
+          <div class="wfmsg" id="wfMsg"></div>
+        </div>
+
+        <footer>
+          <div class="atts" id="atts"></div>
+          <div class="composer">
+            <textarea id="input" rows="1" placeholder="直接说需求就行，比如「画一张……」「做份 PPT……」；拖图片进来可以让我看"></textarea>
+            <div class="crow">
+              <div class="skills">
+                <button data-pre="画一张图：">画图</button>
+                <button data-pre="做一份 PPT：">做PPT</button>
+                <label class="filebtn">附件<input type="file" id="fileInput" hidden multiple></label>
+              </div>
+              <button class="send" id="send">发送 ↑</button>
+            </div>
+          </div>
+          <div class="hint">Enter 发送 · Shift+Enter 换行 · 出图会先让对话模型让出显存，约等十几秒到几十秒</div>
+        </footer>
+      </div>
+
+      <aside class="filesdrawer" id="filesDrawer">
+        <div class="fdhead">
+          <b>会话文件</b><span id="fileCountTxt"></span><span class="fdsp"></span>
+          <button class="fdicon" id="openDir" title="在资源管理器里打开本会话的输出目录">📁 打开目录</button>
+          <button class="fdicon" id="refreshFiles" title="刷新列表">↻</button>
+          <button class="fdclose" id="filesClose" title="收起">×</button>
+        </div>
+        <div class="fdbody" id="filesList"></div>
+        <div class="fdfoot">存于 data/outputs/&lt;会话&gt;/ · 删除会真的删掉磁盘文件</div>
+      </aside>
+    </div>
+  </main>
+</div>
+<div class="modal" id="setupModal">
+  <div class="mbox">
+    <div class="mhead">
+      <b>设置</b><span>小艾需要本机已装好的 Strata（对话模型）和 ComfyUI（出图）</span>
+      <button id="setupClose" title="关闭">×</button>
+    </div>
+    <div class="mbody">
+      <section class="mset">
+        <h4>对话模型 · Strata</h4>
+        <div class="mrow">
+          <input id="setStrataDir" placeholder="Strata 安装目录（含 launch.py），例如 D:\Strata_Windows_">
+          <button id="browseStrata">浏览…</button>
+          <button id="detectStrata">自动检测</button>
+        </div>
+        <div class="mcand" id="strataCand"></div>
+        <div class="mhint" id="strataHint"></div>
+        <label class="mlabel">服务地址 <input id="setStrataBase" placeholder="http://127.0.0.1:18080"></label>
+      </section>
+      <section class="mset">
+        <h4>出图 · ComfyUI</h4>
+        <div class="mrow">
+          <input id="setComfyDir" placeholder="ComfyUI 安装目录（含 main.py，如整合包根目录或 ComfyUI 目录）">
+          <button id="browseComfy">浏览…</button>
+          <button id="detectComfy">自动检测</button>
+        </div>
+        <div class="mcand" id="comfyCand"></div>
+        <div class="mhint" id="comfyHint"></div>
+        <label class="mlabel">服务地址 <input id="setComfyBase" placeholder="http://127.0.0.1:8188"></label>
+      </section>
+      <div class="mhint">ComfyUI 的 Python 与 main.py 会从目录自动推算（便携包 / 整合包 / 仓库版均可）；特殊安装可在 settings.json 的 comfyui.python / comfyui.main 里手动指定。</div>
+      <div class="mmsg" id="setupMsg"></div>
+    </div>
+    <div class="mfoot">
+      <button id="setupCheck">检测</button>
+      <button class="primary" id="setupSave">保存并应用</button>
+    </div>
+  </div>
+</div>
+<div class="lightbox" id="lightbox"><img alt=""><span></span></div>
+<script src="/web/app.js"></script>
+</body>
+</html>
