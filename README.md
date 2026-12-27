@@ -2,6 +2,7 @@
 
 把本机已经装好的 **Strata**（本地大模型服务）和 **ComfyUI**（本地出图）接成一个开箱即用的智能助手：
 浏览器里对话、读图、出图、做 PPT、存文档，全部跑在自己的电脑上，**不联网、不上传**。
+（Strata 推荐这个：[Strata_Windows（魔搭社区）](https://modelscope.cn/models/windecay/Strata_Windows)）
 
 > 类似豆包的本地版：打开一个网页就能用，数据留在本机；区别是模型和服务都在你自己的 GPU 上。
 > 本项目不改动 Strata 与 ComfyUI 的任何文件，只是把它们编排起来。
