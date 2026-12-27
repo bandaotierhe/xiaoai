@@ -361,8 +361,23 @@ def _all_strings(wf: dict) -> list[str]:
     return out
 
 
+def _is_prompt_key(key: str) -> bool:
+    """这条连线是否可能传递提示词文本（跳过 system_prompt / negative 等旁支）。"""
+    k = str(key or "").lower()
+    if "system" in k or k in ("negative", "neg_prompt", "negative_prompt"):
+        return False
+    if k in ("text", "prompt", "value", "string", "source", "on_false", "on_true"):
+        return True
+    return k.startswith("any_")            # rgthree Any Switch 的 any_01 / any_02 ...
+
+
 def _find_text_targets(wf: dict, field: str) -> list[tuple[str, str]]:
-    """从所有节点的 field（positive/negative）连线向上找带 text 或 prompt 字符串输入的节点。"""
+    """从所有节点的 field（positive/negative）连线向上找提示词来源节点。
+
+    兼容常见串法：CLIPTextEncode.text 直接是字符串；或经 PreviewAny / 条件开关
+    （ComfySwitchNode、rgthree Any Switch）/ 字符串处理节点（easy promptReplace）
+    连到 PrimitiveStringMultiline 的 value 上。
+    """
     starts = []
     for nid, node in wf.items():
         if not isinstance(node, dict):
@@ -384,28 +399,22 @@ def _find_text_targets(wf: dict, field: str) -> list[tuple[str, str]]:
         inputs = node.get("inputs") if isinstance(node, dict) else None
         if not isinstance(inputs, dict):
             return
-        hit = None
-        # 经过 text/prompt 连线到达一个字符串源（例如 PrimitiveStringMultiline 的 value）
-        if via_text:
-            for key in ("value", "text", "prompt", "string"):
-                if isinstance(inputs.get(key), str):
-                    hit = key
-                    break
-            if hit:
-                found.append((nid, hit))
-                return
+        ct = str(node.get("class_type") or "").lower()
+        primitive = any(tag in ct for tag in ("primitive", "string", "text")) and "encode" not in ct
         for key in ("text", "prompt"):
             if isinstance(inputs.get(key), str):
-                hit = key
-                break
-        if hit:
-            found.append((nid, hit))
-            return
+                found.append((nid, key))
+                return
+        if via_text or primitive:
+            for key in ("value", "string", "text", "prompt"):
+                if isinstance(inputs.get(key), str):
+                    found.append((nid, key))
+                    return
         for k, v in inputs.items():
-            if str(k).lower() in _EXCLUDE_LINK_KEYS:
+            if str(k).lower() in _EXCLUDE_LINK_KEYS or not _is_prompt_key(k):
                 continue
             if isinstance(v, (list, tuple)) and len(v) == 2 and str(v[0]) in wf:
-                walk(str(v[0]), depth + 1, via_text=str(k).lower() in ("text", "prompt"))
+                walk(str(v[0]), depth + 1, via_text=True)
 
     for s in starts:
         walk(s)
