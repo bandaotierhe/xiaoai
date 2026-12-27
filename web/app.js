@@ -229,8 +229,24 @@ async function stopRun() {
   } catch (e) { }
   if (aborter) aborter.abort();                      // 再本地断流
 }
-function strip(m) { return { role: m.role, content: m.attachments && m.content && typeof m.content === "string"
-  ? m.content : (typeof m.content === "string" ? m.content : "") }; }
+function strip(m) {
+  const content = m.attachments && m.content && typeof m.content === "string"
+    ? m.content : (typeof m.content === "string" ? m.content : "");
+  const out = { role: m.role, content };
+  if (m.role === "user" && m.attachments && m.attachments.length)
+    out.attachments = m.attachments.map(a => ({ name: a.name || "" }));
+  if (m.role === "assistant") {
+    const imgs = (m.images || []).map(im => ({
+      name: im.name || "", size: (im.meta && im.meta.size) || "",
+      workflow: (im.meta && im.meta.workflow) || "", prompt: ((im.meta && im.meta.prompt) || "").slice(0, 1500),
+    })).filter(im => im.prompt || im.name);
+    const files = (m.deliverables || []).map(d => ({ name: d.name || "", kind: d.kind || "" }))
+      .filter(d => d.name);
+    if (imgs.length) out.images = imgs;
+    if (files.length) out.deliverables = files;
+  }
+  return out;
+}
 function picCard(ev) {
   const m = ev.meta || {};
   const f = el(`<figure class="pic"><img src="${ev.url}" alt=""><figcaption></figcaption></figure>`);

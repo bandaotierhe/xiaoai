@@ -151,6 +151,12 @@ class Agent:
 - 用户说"随便/你定"时自己拍板，不要反问一堆。
 - 不确定就说不确定，别编。中文回答，除非用户用别的语言。
 - 出图或做 PPT 会占用 GPU，需要把对话模型的显存让出来（你会看到进度提示），别担心，之后会自动恢复。
+# 同一对话里的记忆
+- 你在这条对话里有上下文记忆：此前每轮生成过的图片（提示词、画幅）和交付文件会以
+  「[本轮生成过图片…，提示词：…]」这样的注记出现在历史消息里。
+- 用户说"刚才那张 / 同一个人物 / 改一下背景 / 换个姿势 / 再来一张"时，沿用之前提示词里的主体、服装、
+  场景、风格、光线等细节，只改用户要求改的部分，保持连贯；如果是全新的画面就按新诉求写。
+- 不要声称自己"没有记忆""每次出图都是独立的"——对话历史会随每条消息一起给你。
 """
 
     # ---------- 主循环 ----------
@@ -213,7 +219,8 @@ class Agent:
     # ---------- 无原生 tools 的退路：先分类再执行 ----------
     def _fallback_run(self, history, caps, messages):
         last = next((m for m in reversed(history) if m.get("role") == "user"), {"content": ""})
-        intent, brief = self.classify(str(last.get("content", "")))
+        context = self._history_context(history)
+        intent, brief = self.classify(str(last.get("content", "")), context)
         session_dir = Path(caps["session_dir"])
         session_dir.mkdir(parents=True, exist_ok=True)
         if intent in ("draw", "ppt"):
@@ -222,7 +229,7 @@ class Agent:
                 # 分类模式下没人替用户打磨提示词：先把诉求转成官方规范的英文 caption，别把中文原话直接扔给生图模型
                 self.emit({"type": "status", "msg": "正在把画面诉求打磨成 MOSS-Image 提示词…"})
                 try:
-                    args["caption"] = self._to_moss_caption(brief)
+                    args["caption"] = self._to_moss_caption(brief, context)
                 except Exception:                                          # noqa: BLE001
                     pass                                                    # 转不了就用原话兜底
                 r = self.dispatch("draw_image", args, session_dir)
@@ -242,9 +249,25 @@ class Agent:
                     self.emit({"type": "text", "v": ev["v"]})
         self.emit({"type": "done"})
 
-    def classify(self, text: str) -> tuple:
+    def _history_context(self, history: list, limit: int = 8, chars: int = 1200) -> str:
+        """同一对话的近期上下文（给分类 / 提示词改写这类单次调用用，让它们也能接上前文）。"""
+        lines: list[str] = []
+        for m in history[-limit:]:
+            role = m.get("role")
+            content = str(m.get("content") or "").strip()
+            if not content or role not in ("user", "assistant"):
+                continue
+            who = "用户" if role == "user" else "小艾"
+            lines.append(f"{who}：{content[:chars]}")
+        return "\n".join(lines)[-2400:]
+
+    def classify(self, text: str, context: str = "") -> tuple:
         prompt = ("判断下面这条需求该用哪个能力，只回答一个 JSON："
-                  '{"intent":"chat|draw|ppt","brief":"一句话复述需求"}\n\n' + text[:600])
+                  '{"intent":"chat|draw|ppt","brief":"一句话复述需求（如果是在延续或修改之前画过的图，'
+                  '把要改什么也写进 brief）"}')
+        if context:
+            prompt += "\n\n同一对话的近期上下文（参考用，判断本次意图）：\n" + context
+        prompt += "\n\n本次需求：" + text[:600]
         got = ""
         try:
             for ev in self.llm.chat_stream([{"role": "user", "content": prompt}], None, temperature=0.0):
@@ -348,8 +371,11 @@ class Agent:
         return {"ok": True, "path": str(dest), "url": f"/files/{url}", "seconds": r.get("seconds"),
                 "size": f"{w}x{h}", "note": "图已经作为卡片交给用户，正文里不要再重复描述画面细节，一句结论即可"}
 
-    def _to_moss_caption(self, idea: str) -> str:
-        """中文诉求 → MOSS-Image 官方风格英文 caption（趁 LLM 还在显存里做掉）。"""
+    def _to_moss_caption(self, idea: str, context: str = "") -> str:
+        """中文诉求 → MOSS-Image 官方风格英文 caption（趁 LLM 还在显存里做掉）。
+
+        context 是同一对话的近期上下文：延续/修改之前的画面时沿用其中的主体、风格与细节。
+        """
         ask = ("把下面的画面诉求改写成一段给文生图模型的英文散文提示词（caption），按这些规矩写：\n"
                "1. 逐项写具体，不是只点类别：主体与动作、外观细节、场景环境、镜头与构图、媒介风格、光线、"
                "材质质感、色板、情绪；例如别写 \"a forest\"，写 \"a misty pine forest at dawn, shafts of "
@@ -361,7 +387,11 @@ class Agent:
                "5. 画的是人体时（裸体、情色、动作场面都一样），把人体写直接：姿态、体型、身体各部位的形态"
                "与皮肤质感、表情、光线在身体上的走向、人物之间的互动；用词直白不含蓄，"
                "别用风景式的华丽辞藻稀释主体。\n"
-               "只输出提示词散文本身，不要引号包裹、不要解释、不要分点。\n\n画面诉求：" + idea)
+               "只输出提示词散文本身，不要引号包裹、不要解释、不要分点。\n")
+        if context:
+            ask += ("\n同一对话此前的上下文（如果本次是在延续/修改之前画过的画面，沿用其中的主体、服装、场景、"
+                    "风格与细节，只改用户要求改的部分；如果是全新画面就忽略）：\n" + context + "\n")
+        ask += "\n画面诉求：" + idea
         out = ""
         try:
             for ev in self.llm.chat_stream([{"role": "user", "content": ask}], None, temperature=0.4, max_tokens=2000):

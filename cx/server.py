@@ -431,6 +431,7 @@ def make_handler(app: App):
         def chat(self, body: dict):
             app.interrupt.clear()                    # 新一轮，把上一轮的停止信号清掉
             history = [m for m in (body.get("messages") or []) if m.get("role") in ("user", "assistant")]
+            history = history_with_artifacts(history)
             sid = re.sub(r"\W", "", str(body.get("session") or "default"))[:40] or "default"
             caps = {"session_dir": app.s.outputs / sid}
             try:
@@ -566,6 +567,48 @@ def make_handler(app: App):
             return self._json(200, {"ok": True, "text": out})
 
     return Handler
+
+
+def history_with_artifacts(history: list) -> list:
+    """同一对话的记忆：把此前每轮生成过的图片提示词、交付文件、附件名写成文字注记。
+
+    这样模型在后续轮次里知道之前画过什么（角色/场景/风格/提示词细节），修改或延续同一画面时能保持一致。
+    只保留 role/content 两个字段，避免把多余字段传给 OpenAI 兼容接口。
+    """
+    out: list = []
+    for m in history:
+        role = m.get("role")
+        content = m.get("content")
+        if not isinstance(content, str):
+            content = "" if content is None else str(content)
+        if role == "user":
+            atts = [str(a.get("name") or "").strip() for a in (m.get("attachments") or [])
+                    if isinstance(a, dict) and str(a.get("name") or "").strip()]
+            if atts:
+                content = (content + "\n" if content else "") + f"[本轮用户附带了文件：{'、'.join(atts[:8])}]"
+        elif role == "assistant":
+            notes: list[str] = []
+            imgs = m.get("images") if isinstance(m.get("images"), list) else []
+            for im in imgs[:6]:
+                if not isinstance(im, dict):
+                    continue
+                prompt = str(im.get("prompt") or "").strip()
+                size = str(im.get("size") or "").strip()
+                wf = str(im.get("workflow") or "").strip()
+                if prompt:
+                    head = "、".join(x for x in (size, (f"工作流 {wf}" if wf and wf != "builtin" else "")) if x)
+                    notes.append(f"[本轮生成过图片{f'（{head}）' if head else ''}，提示词：{prompt[:1200]}]")
+                else:
+                    notes.append(f"[本轮生成过图片 {str(im.get('name') or '').strip()}]".rstrip())
+            files = m.get("deliverables") if isinstance(m.get("deliverables"), list) else []
+            names = [str(f.get("name") or "").strip() for f in files if isinstance(f, dict)]
+            names = [n for n in names if n]
+            if names:
+                notes.append(f"[本轮交付过文件：{'、'.join(names[:8])}]")
+            if notes:
+                content = (content + "\n" if content else "") + "\n".join(notes)
+        out.append({"role": role, "content": content})
+    return out
 
 
 def enrich(history, s: "Settings", attachments) -> list:
