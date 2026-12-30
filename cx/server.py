@@ -431,6 +431,10 @@ def make_handler(app: App):
         def chat(self, body: dict):
             app.interrupt.clear()                    # 新一轮，把上一轮的停止信号清掉
             history = [m for m in (body.get("messages") or []) if m.get("role") in ("user", "assistant")]
+            attachments = body.get("attachments")
+            if not isinstance(attachments, list) or not attachments:
+                last_u = next((m for m in reversed(history) if m.get("role") == "user"), None)
+                attachments = (last_u or {}).get("attachments") or []
             history = history_with_artifacts(history)
             sid = re.sub(r"\W", "", str(body.get("session") or "default"))[:40] or "default"
             caps = {"session_dir": app.s.outputs / sid}
@@ -439,9 +443,20 @@ def make_handler(app: App):
                 caps["comfy"] = app.comfy.alive()
             except Exception:                                    # noqa: BLE001
                 pass
-            history = enrich(history, app.s, body.get("attachments") or [])
+            history = enrich(history, app.s, attachments)
+            has_images = any(isinstance(m.get("content"), list) for m in history)
+            no_vision = bool(has_images and not caps.get("vision"))
+            if no_vision:
+                # 模型没接视觉编码器时别让它对着看不见的图编故事：明确告知，并让模型如实说明
+                last = history[-1] if history else None
+                if isinstance(last, dict) and last.get("role") == "user" and isinstance(last.get("content"), list):
+                    last["content"].insert(0, {"type": "text", "text": "[系统提示：当前对话模型没有接入视觉编码器，"
+                                                                          "看不到这张图片，请如实说明，不要猜测画面内容]"})
             self._sse_open()
             emit = self._sse
+            if no_vision:
+                emit({"type": "status", "msg": "当前对话模型没有接入视觉编码（/v1/models 的 input_modalities 不含 image），"
+                                               "小艾看不到图片内容；请在 Strata 里开启视觉编码器后重试"})
             self._ensure_llm(emit, caps)              # Strata 没起就先代管拉起（模型文件已就绪时约 30~60s）
             self._guard(history, caps, emit)      # 就在连接线程里跑；写完随 socket 关闭收尾
             return None
@@ -611,23 +626,43 @@ def history_with_artifacts(history: list) -> list:
     return out
 
 
+def _attachment_file(s: "Settings", raw) -> Path | None:
+    """附件路径必须是 data/uploads 里的真实文件；避免 /api/chat 被用来读本机任意文件。"""
+    try:
+        p = Path(str(raw or "").strip()).resolve()
+        uploads = Path(s.uploads).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if not p.is_file():
+        return None
+    if p.parent != uploads and uploads not in p.parents:
+        return None
+    return p
+
+
 def enrich(history, s: "Settings", attachments) -> list:
     """附件合并：图片→data URL（走视觉编码器）；文本类→拼进正文。"""
     if not attachments:
         return history
     note, images = [], []
     for a in attachments:
-        p = Path(str(a.get("path") or ""))
-        if not p.is_file():
+        if not isinstance(a, dict):
+            continue
+        p = _attachment_file(s, a.get("path"))
+        if p is None:
             continue
         if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
-            images.append(f"data:{mimetypes.guess_type(str(p))[0] or 'image/png'};base64,"
-                          f"{base64.b64encode(p.read_bytes()).decode()}")
+            mid = mimetypes.guess_type(str(p))[0] or "image/png"
+            if mid not in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+                mid = "image/png"
+            images.append(f"data:{mid};base64,{base64.b64encode(p.read_bytes()).decode()}")
             note.append(f"[附件图片：{p.name}，请结合画面回答]")
         elif p.suffix.lower() in (".md", ".txt", ".csv", ".json", ".py", ".log"):
             note.append("[附件文档 " + p.name + "]\n" + p.read_text(encoding="utf-8", errors="replace")[:12000])
         else:
             note.append(f"[附件：{p.name}，{p.stat().st_size} 字节；这个格式小艾还没接]")
+    if not note:
+        return history
     out = list(history)
     if out and out[-1].get("role") == "user":
         last = dict(out[-1])

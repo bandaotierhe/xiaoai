@@ -140,9 +140,16 @@ class Agent:
 
 # 你能做的事（都在本机，不联网、不出企业内网）
 - 对话、写作、分析、读文档；用户上传的图片你能直接看（视觉模型已接入：{caps.get('vision', True)}）
+- 看图与反推：把图片内容写成中文描述，或反推成能直接生图的英文提示词
 - 出图：本地 MOSS-Image（ComfyUI 出图服务当前：{'在线' if caps.get('comfy') else '需要先拉起，你调用时会自动启动'}）
 - 交付件：.pptx 演示文稿、.md 文档，会作为文件卡片交给用户
 - 模型：{caps.get('model', 'local model')}，上下文 {caps.get('context', '—')} tokens
+
+# 看图与反推提示词
+- 用户上传图片时，图片会以 image_url 的形式随消息一起发给你，你看到的就是画面本身。
+- 被要求「看图」或「反推出图提示词」时：先如实按画面写（主体与数量、动作与姿态、服装与配色、场景与背景、构图与镜头、光线、画风），再给可直接用的英文提示词；
+  不要凭文件名、聊天文字或自己猜画，看不清的地方就说看不清。
+- 如果系统提示说当前模型没有接入视觉编码器，就坦白告知看不到图片，不要编造画面内容。
 
 {MOSS_RULES}
 {PPT_RULES}
@@ -338,9 +345,22 @@ class Agent:
             if a.s.get("comfyui.free_vram_after_draw", True):
                 a.comfy.free_vram()
             if self.released and a.s.get("strata_control.wake_after_draw", True):
-                r = a.llm.restore(background=True)
-                a.emit({"type": "gpu", "state": "waking", "msg": "出图结束，对话模型正在后台取回显存",
-                        "vram": r.get("vram")})
+                # 必须等对话模型真醒（gpu_sleep 的 /v1/gpu/wake 只是异步 202）：
+                # 下一轮还要让模型看工具结果写回复，后台取回不管的话请求会被 503 顶回来，
+                # 看起来就是“画完图就结束了、不会切回对话模型”。
+                try:
+                    a.emit({"type": "gpu", "state": "waking", "msg": "出图结束，正在取回对话模型（加载需要一点时间）"})
+                except Abort:
+                    pass
+                r = a.llm.restore(background=False)
+                try:
+                    a.emit({"type": "gpu", "state": "awake" if r.get("ok") else "yielded",
+                            "ok": bool(r.get("ok")),
+                            "msg": ("对话模型已就绪" if r.get("ok")
+                                    else "对话模型没取回来：" + str(r.get("error") or "未知原因")),
+                            "vram": r.get("vram")})
+                except Abort:
+                    pass
             return False
 
     def tool_draw(self, args: dict, session_dir: Path) -> dict:

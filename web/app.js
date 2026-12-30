@@ -58,7 +58,9 @@ function renderHistory() {
   if (!c.msgs.length && !live) { stream.appendChild(welcome || el('<div class="welcome" id="welcome"><h1>我是小艾</h1><p>说点什么开始。</p></div>')); return; }
   c.msgs.forEach(m => {
     if (m.role === "system") return;
-    const b = bubble(m.role === "user" ? "user" : "bot", m.content || "", m.reasoning || "");
+    const shown = (typeof m.content === "string" ? m.content : "")
+      + (m.attachments && m.attachments.length ? ((m.content ? "\n" : "") + "📎 " + m.attachments.map(a => a.name).join("、")) : "");
+    const b = bubble(m.role === "user" ? "user" : "bot", shown, m.reasoning || "");
     renderDeliverables(b, m);          // 历史回放也带上图卡和文件卡，切回来不丢成果
   });
   if (live) stream.appendChild(live);   // 这个对话还在生成：把实时节点接回来，过程继续可见
@@ -130,15 +132,16 @@ function deleteConv(k) {
 /* ---------- 收发 ---------- */
 async function send(text) {
   text = (text ?? input.value).trim();
-  if (!text || busy) return;
+  if (busy) return;
+  if (!text && !pending.length) return;               // 只粘了图/文件不写字也能直接发
   busy = true; setBusy(true);
   if ($("#welcome")) $("#welcome").remove();
   const c = cur();
   const att = pending.map(p => ({ name: p.name, path: p.path }));
   c.msgs.push({ role: "user", content: text, attachments: att });
-  if (c.msgs.length <= 2) { c.title = text.slice(0, 22); $("#chatTitle").textContent = c.title; }
+  if (c.msgs.length <= 2) { c.title = (text || (att[0] && att[0].name) || "新对话").slice(0, 22); $("#chatTitle").textContent = c.title; }
   c.at = Date.now(); save(); pending = []; atts.innerHTML = "";
-  const ub = bubble("user", text + (att.length ? "\n📎 " + att.map(a => a.name).join("、") : ""));
+  const ub = bubble("user", (text || "") + (att.length ? (text ? "\n" : "") + "📎 " + att.map(a => a.name).join("、") : ""));
   const bot = bubble("bot", "");
   const mySid = sid;                                   // 生成中途用户可能切到别的对话，节点要记在自己名下
   liveNodes[mySid] = bot;
@@ -149,7 +152,7 @@ async function send(text) {
   try {
     aborter = new AbortController();
     const res = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session: sid, messages: c.msgs.map(strip) }), signal: aborter.signal });
+      body: JSON.stringify({ session: sid, messages: c.msgs.map(strip), attachments: att }), signal: aborter.signal });
     const reader = res.body.getReader(), dec = new TextDecoder();
     let buf = "";
     while (true) {
@@ -353,6 +356,29 @@ function fileCard(ev) {
 }
 
 /* ---------- 附件 ---------- */
+function pastedFiles(e) {
+  const cd = e.clipboardData || window.clipboardData;
+  if (!cd) return [];
+  let files = [...(cd.files || [])];
+  if (!files.length && cd.items) {
+    for (const it of cd.items) {
+      if (it.kind === "file") { const f = it.getAsFile(); if (f) files.push(f); }
+    }
+  }
+  return files;
+}
+function namePasted(f, i) {
+  let name = String(f.name || "").trim();
+  const mime = f.type || "";
+  if (!name || /^image\.(png|jpe?g|webp|gif)$/i.test(name)) {
+    const ext = mime.includes("jpeg") ? "jpg" : mime.includes("webp") ? "webp" : mime.includes("gif") ? "gif"
+      : mime.includes("png") ? "png" : mime.includes("pdf") ? "pdf" : mime.includes("plain") ? "txt"
+      : (mime.split("/")[1] || "bin").slice(0, 8);
+    const d = new Date(), p = n => String(n).padStart(2, "0");
+    name = `粘贴-${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}${i ? "-" + (i + 1) : ""}.${ext}`;
+  }
+  return new File([f], name, { type: mime || "application/octet-stream" });
+}
 async function attach(files) {
   for (const f of files) {
     if (f.size > 8 * 1024 * 1024) { alert("文件太大（>8MB），先压缩一下"); continue; }
@@ -658,6 +684,12 @@ $("#newConv").onclick = () => { sid = newSid(); sessions[sid] = { title: "新对
 document.querySelectorAll(".asks button").forEach(b => b.onclick = () => { input.value = b.textContent; send(); });
 document.querySelectorAll(".skills [data-pre]").forEach(b => b.onclick = () => { input.value = b.dataset.pre; input.focus(); });
 $("#fileInput").onchange = e => attach(e.target.files);
+addEventListener("paste", e => {
+  const files = pastedFiles(e);
+  if (!files.length) return;                           // 纯文本粘贴照常进输入框
+  e.preventDefault();
+  attach(files.map(namePasted));
+});
 addEventListener("dragover", e => e.preventDefault());
 addEventListener("drop", e => { e.preventDefault(); if (e.dataTransfer.files.length) attach(e.dataTransfer.files); });
 $("#wfBtn").onclick = () => {

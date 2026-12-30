@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +34,14 @@ from . import winproc as wp
 
 class ToolSupportError(RuntimeError):
     """模型/服务端不吃 tools，需要退回"独立意图分类 + 正则"的路由方式。"""
+
+
+_NEED_STATE = re.compile(r"needed|missing|未下载|缺少|缺失", re.I)
+
+
+def _state_unavailable(state) -> bool:
+    """启动器给模型档案标的“文件还没备齐 / 不可用”状态（如 'model files needed'）。"""
+    return bool(_NEED_STATE.search(str(state or "")))
 
 
 class Strata:
@@ -153,11 +162,37 @@ class Strata:
                 rows[mid] = {"id": mid, "title": mid, "state": "已加载" if (row.get("status") or {}).get("value") == "loaded" else "就绪",
                              "selected": False}
         sel = self.selected_profile()
-        out = [{"id": p["id"], "title": p["title"], "state": p.get("state", ""), "selected": p["id"] == sel} for p in profs]
+        out = [{"id": p["id"], "title": p["title"], "state": p.get("state", ""), "selected": p["id"] == sel,
+                "usable": not _state_unavailable(p.get("state", ""))} for p in profs]
         out += list(rows.values())
         if not out and self._model and self._model != "auto":
-            out.append({"id": self._model, "title": self._model, "state": "就绪", "selected": False})
+            out.append({"id": self._model, "title": self._model, "state": "就绪", "selected": False, "usable": True})
         return out
+
+    def _default_catalog_target(self) -> str:
+        """没指定模型时挑一个能直接加载的：优先已选中且可用的，其次第一个文件齐的，最后才退回第一项。"""
+        rows = self.model_catalog()
+        if not rows:
+            return ""
+        sel = self.selected_profile()
+        for r in rows:
+            if r.get("selected") and r.get("usable", True):
+                return str(r["id"])
+        for r in rows:
+            if r.get("usable", True):
+                return str(r["id"])
+        return str(rows[0]["id"])
+
+    def _catalog_row(self, target: str) -> dict | None:
+        """按 id / title 在模型目录里找目标项，用于判断它的文件备没备齐。"""
+        low = str(target or "").strip().lower()
+        if not low:
+            return None
+        for r in self.model_catalog():
+            names = {str(r.get("id") or "").lower(), str(r.get("title") or "").lower()}
+            if low in names:
+                return r
+        return None
 
     def model_state(self) -> dict:
         """当前加载的是哪个模型（/health 的 model 字段）。"""
@@ -167,29 +202,45 @@ class Strata:
             return ""
 
     def switch_model(self, target: str, wait_s: int = 240) -> dict:
-        """把 Strata 换成 target 模型：没在跑就代管启动；在跑就换模型重启（写回启动器的选择并重启进程）。"""
-        with self._switching_lock():
-            root = self.strata_root
-            if root is None:
-                return {"ok": False, "error": "找不到 Strata 包根目录（launch.py / portable.py 不在旁边），无法切换"}
-            portable = discover.is_portable_strata(root)
-            if not self.alive():
-                target = (target or "").strip() or self.selected_profile()
-                if not target:
-                    rows = self.model_catalog()
-                    target = rows[0]["id"] if rows else ""
-                return self._start_strata(root, target, wait_s)
-            current = self.model_state()
-            if current and self._same_model(current, target):
-                return {"ok": True, "restarted": False, "note": "当前已是这个模型，不用重启"}
-            selected = self._profile_for(root, target)
-            if portable and not selected:
-                return {"ok": False, "error": f"Strata-T8 里没有找到这个模型的运行配置：{target or '（空）'}"}
-            pid = self._server_pid()
-            if pid:
-                self._terminate(pid)
-            self._set_selected(root, selected)
-            return self._start_strata(root, selected, wait_s, note="换模型中，Strata 正在重新加载")
+        """把 Strata 换成 target 模型：没在跑就代管启动；在跑就换模型重启（写回启动器的选择并重启进程）。
+
+        同一时间只允许一次启动/切换：正在启动或切换时再点，立刻给提示而不是排队干等。
+        """
+        lock = self._switching_lock()
+        if not lock.acquire(timeout=5):
+            return {"ok": False, "error": "Strata 正在启动或切换模型，请稍等几秒再试"}
+        try:
+            return self._switch_model_locked(target, wait_s)
+        finally:
+            lock.release()
+
+    def _switch_model_locked(self, target: str, wait_s: int = 240) -> dict:
+        root = self.strata_root
+        if root is None:
+            return {"ok": False, "error": "找不到 Strata 包根目录（launch.py / portable.py 不在旁边），无法切换"}
+        portable = discover.is_portable_strata(root)
+        target = str(target or "").strip()
+        if not target:
+            target = self.selected_profile() or self._default_catalog_target()
+        if not target:
+            return {"ok": False, "error": "Strata 里没有可用的模型档案（profiles/*.json）"}
+        row = self._catalog_row(target)
+        if row is not None and not row.get("usable", True):
+            return {"ok": False, "error": f"模型「{row.get('title') or target}」的文件还没备齐（{row.get('state') or '不可用'}），"
+                                          "请先在 Strata 里把它的模型文件下载/导入完整再切换"}
+        if not self.alive():
+            return self._start_strata(root, target, wait_s)
+        current = self.model_state()
+        if current and self._same_model(current, target):
+            return {"ok": True, "restarted": False, "note": "当前已是这个模型，不用重启"}
+        selected = self._profile_for(root, target)
+        if portable and not selected:
+            return {"ok": False, "error": f"Strata-T8 里没有找到这个模型的运行配置：{target or '（空）'}"}
+        pid = self._server_pid()
+        if pid:
+            self._terminate(pid)
+        self._set_selected(root, selected)
+        return self._start_strata(root, selected, wait_s, note="换模型中，Strata 正在重新加载")
 
     def _same_model(self, current: str, target: str) -> bool:
         return current.strip().lower() in (target.strip().lower(), str(target).rsplit("/", 1)[-1].strip().lower())
@@ -307,10 +358,7 @@ class Strata:
         """启动 Strata（模型文件都已就绪，通常 30~60 秒）并等 /health 应答。"""
         if discover.is_portable_strata(root):
             return self._start_portable(root, selected, wait_s, note)
-        selected = str(selected or "").strip() or self.selected_profile()
-        if not selected:
-            rows = self.model_catalog()
-            selected = rows[0]["id"] if rows else ""
+        selected = str(selected or "").strip() or self.selected_profile() or self._default_catalog_target()
         if not selected:
             return {"ok": False, "error": "Strata 里没有可用的模型档案（profiles/*.json）"}
         python = self._bundled_python(root) or sys.executable
@@ -318,15 +366,42 @@ class Strata:
             python = str(Path(python).with_name("python.exe"))
         args = [python, "-B", str(root / "launch.py"), "--profile", str(selected),
                 "--no-download", "--yes", "--setup-timeout", "1800", "--port", self.control.rsplit(":", 1)[-1]]
-        self._strata_proc = subprocess.Popen(args, cwd=str(root), stdout=subprocess.DEVNULL,
-                                             stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        # 启动输出写到 logs/xiaoai-strata.log：起不来时能看原因（以前丢进 DEVNULL 什么都看不到）
+        logs_dir = getattr(self.st, "logs", None) or (root / "logs")
+        log_path = Path(logs_dir) / "xiaoai-strata.log"
+        log_file = None
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_file = open(log_path, "ab")                 # noqa: SIM115
+        except OSError:
+            log_path = None
+        try:
+            self._strata_proc = subprocess.Popen(args, cwd=str(root), stdin=subprocess.DEVNULL,
+                                                 stdout=log_file or subprocess.DEVNULL,
+                                                 stderr=log_file or subprocess.DEVNULL,
+                                                 creationflags=NO_WINDOW)
+        except OSError as e:
+            return {"ok": False, "error": f"启动 Strata 失败：{e}"}
+        finally:
+            if log_file is not None:
+                try:
+                    log_file.close()
+                except OSError:
+                    pass
         deadline = time.time() + wait_s
         while time.time() < deadline:
             if self.alive():
                 return {"ok": True, "restarted": True, "note": note or "Strata 已启动",
                         "model": self.model_state()}
+            rc = self._strata_proc.poll()
+            if rc is not None:
+                tail = f"，看日志 {log_path}" if log_path else ""
+                why = _log_tail(log_path)
+                return {"ok": False,
+                        "error": f"Strata 启动失败（退出码 {rc}）{('：' + why) if why else ''}{tail}"}
             time.sleep(2)
-        return {"ok": False, "error": f"等 Strata 启动超时（{wait_s}s）：模型文件可能正在准备，看 Strata 控制台",
+        return {"ok": False,
+                "error": f"等 Strata 启动超时（{wait_s}s）：模型可能还在加载{('，看日志 ' + str(log_path)) if log_path else ''}",
                 "pid": getattr(self._strata_proc, "pid", None)}
 
     def _portable_server_entry(self, root: Path, cfg_path: Path) -> Path | None:
@@ -562,21 +637,56 @@ class Strata:
                         "error": "卸载后显存还是没降下来（可能有别的程序占着，或显存读数不可用）"}
             time.sleep(1.0)
 
-    def restore(self, background: bool = True) -> dict:
-        """把显存拿回来：睡着就走 /v1/gpu/wake，被卸载过就走 /v1/load；默认后台触发。"""
+    def restore(self, background: bool = True, wait_s: float | None = None) -> dict:
+        """把显存拿回来并确认对话模型真的可用。
+
+        - GPU 休眠（/v1/gpu/sleep）：/v1/gpu/wake 只是异步 202，要轮询 /v1/status.gpu_sleep 直到 awake；
+        - 被卸载过：走 /v1/load（同步；Strata-T8 会阻塞到加载完）。
+        background=False 时阻塞到模型就绪——出图后还要继续下一轮对话，必须等它真醒过来。
+        """
         def go():
             info = self.gpu_sleep_status()
             state = str(info.get("state") or "")
-            if state == "asleep" and self._control("/v1/gpu/wake", timeout=30).get("ok"):
-                return {"method": "gpu_wake", "ok": True}
+            if state == "awake":
+                return {"method": "gpu_wake", "ok": True, "error": ""}
+            if state in ("asleep", "waking"):
+                return self._wake_and_wait(state, wait_s)
             r = self._control("/v1/load", timeout=300)
-            return {"method": "load", "ok": bool(r.get("ok")), "error": r.get("error", "")}
+            if not r.get("ok"):
+                return {"method": "load", "ok": False, "error": str(r.get("error") or "")[:200]}
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                if self.is_loaded():
+                    return {"method": "load", "ok": True, "error": ""}
+                time.sleep(0.5)
+            return {"method": "load", "ok": False, "error": "模型加载完但接口还没就绪"}
         if background:
             threading.Thread(target=go, daemon=True).start()
             return {"method": "async_load", "vram": vram_mib()}
         out = go()
-        time.sleep(float(self.st.get("strata_control.wait_after_wake_s", 2)))
+        if out.get("ok"):
+            time.sleep(float(self.st.get("strata_control.wait_after_wake_s", 2)))
         return {**out, "vram": vram_mib()}
+
+    def _wake_and_wait(self, state: str = "", wait_s: float | None = None) -> dict:
+        """POST /v1/gpu/wake（异步 202）后轮询 /v1/status.gpu_sleep，直到 awake 或明确失败。"""
+        if state != "waking":
+            r = self._control("/v1/gpu/wake", timeout=30)
+            if not r.get("ok"):
+                return {"method": "gpu_wake", "ok": False, "error": str(r.get("error") or "")[:200]}
+        timeout = float(wait_s if wait_s is not None else self.st.get("strata_control.wake_timeout_s", 300))
+        deadline = time.time() + max(5.0, timeout)
+        while time.time() < deadline:
+            info = self.gpu_sleep_status()
+            st = str(info.get("state") or "")
+            if st == "awake":
+                return {"method": "gpu_wake", "ok": True, "error": ""}
+            if info.get("restart_required") or st == "recovery":
+                why = str(info.get("error_code") or "")
+                return {"method": "gpu_wake", "ok": False,
+                        "error": "GPU 唤醒失败" + (f"（{_SLEEP_ERRORS.get(why, why)}）" if why else "")}
+            time.sleep(0.5)
+        return {"method": "gpu_wake", "ok": False, "error": f"等 GPU 唤醒超时（{int(timeout)}s）"}
 
     def _control(self, path: str, payload=None, timeout: float = 120):
         try:
@@ -648,6 +758,20 @@ class Strata:
                         calls.append({"id": slot["id"] or f"call_{idx}", "name": slot["name"], "arguments": args})
                     yield {"type": "tool_calls", "v": calls}
                 yield {"type": "done", "v": obj.get("usage") or {}}
+
+
+def _log_tail(path, lines: int = 4, width: int = 200) -> str:
+    """取日志最后几行里像样的错误说明（给启动失败提示用；读不到返回空串）。"""
+    if not path:
+        return ""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    keep = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    keep = [ln for ln in keep if not ln.startswith("Selected model:")]
+    snippet = " / ".join(keep[-lines:]) if keep else ""
+    return snippet[:width]
 
 
 _SLEEP_ERRORS = {
