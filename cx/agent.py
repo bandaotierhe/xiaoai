@@ -234,7 +234,7 @@ class Agent:
             args = {"brief": brief, "caption": brief}
             if intent == "draw":
                 # 分类模式下没人替用户打磨提示词：先把诉求转成官方规范的英文 caption，别把中文原话直接扔给生图模型
-                self.emit({"type": "status", "msg": "正在把画面诉求打磨成 MOSS-Image 提示词…"})
+                self.emit({"type": "status", "msg": "正在把画面诉求打磨成生图提示词…"})
                 try:
                     args["caption"] = self._to_moss_caption(brief, context)
                 except Exception:                                          # noqa: BLE001
@@ -323,7 +323,7 @@ class Agent:
             if not a.llm.is_loaded():
                 a.emit({"type": "gpu", "state": "idle", "msg": "对话模型当前未占用显存，直接出图"})
                 return self
-            a.emit({"type": "gpu", "state": "yielding", "msg": "把显存让给 MOSS-Image（对话模型休眠/卸载中）"})
+            a.emit({"type": "gpu", "state": "yielding", "msg": "把显存让给生图服务（对话模型休眠/卸载中）"})
             self.released = a.llm.release()
             v = self.released.get("vram") or {}
             if self.released.get("ok"):
@@ -376,7 +376,7 @@ class Agent:
                                         negative=args.get("negative") or None,
                                         should_stop=self.stopped,
                                         on_progress=lambda p: self.emit({"type": "progress", "name": "draw_image",
-                                                                         "detail": f"MOSS-Image 生成中… {p['elapsed']}s"}))
+                                                                         "detail": f"生图处理中… {p['elapsed']}s"}))
                 name = f"{stamp}.png"
                 dest = session_dir / name
                 self.comfy.fetch(r["images"][0], dest)
@@ -443,7 +443,7 @@ class Agent:
                 img = None
                 idea = sl.get("image_prompt") or sl.get("title", "")
                 if self.s.get("ppt.auto_illustrate", True) and idea:
-                    self.emit({"type": "status", "msg": "PPT 需要配图，先把画面诉求转成 MOSS 提示词"})
+                    self.emit({"type": "status", "msg": "PPT 需要配图，先把画面诉求转成生图提示词"})
                     caption = self._to_moss_caption(idea)
                     r = self.tool_draw({"brief": idea, "caption": caption, "aspect": sl.get("aspect", "3:4")}, session_dir)
                     if r.get("ok"):

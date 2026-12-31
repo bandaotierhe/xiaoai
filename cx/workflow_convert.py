@@ -2,7 +2,7 @@
 
 只做纯数据转换，不依赖 ComfyUI 前端。节点输入名/默认控件顺序来自 /object_info/<节点类型>；
 新版界面保存的 widgets_values_named 直接可用，老版按 schema 顺序回退匹配。
-子图（subgraph）/ 缺失节点 / 前端专用节点会明确报错，让用户在 ComfyUI 里「导出 (API)」后上传。
+子图（subgraph）会先展开成平铺节点；缺失节点 / 前端专用节点会明确报错。
 """
 from __future__ import annotations
 
@@ -224,21 +224,227 @@ def _widget_values(node: dict, schema: dict) -> dict:
     return out
 
 
+_SG_WIDGET_TYPES = {"STRING", "INT", "FLOAT", "BOOLEAN", "COMBO", "COMFY_DYNAMICCOMBO_V3"}
+
+
+def _sg_node_mode(n: dict) -> int:
+    try:
+        return int(n.get("mode", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+class _SubgraphExpander:
+    """把 ComfyUI 界面工作流里的子图（subgraph）实例展开成平铺节点。
+
+    新版 ComfyUI 官方模板普遍用一个子图节点把整条流程打包（如 Krea-2、Z-Image、MOSS-Image）。
+    /prompt 的 API 格式不认识子图节点，所以先展开：内层节点 id 加实例前缀、内层连线接到外层来源、
+    实例上暴露的控件值覆盖到内层对应输入，最后不再保留 definitions.subgraphs。
+    """
+
+    def __init__(self, ui: dict):
+        self.ui = ui if isinstance(ui, dict) else {}
+        defs = (self.ui.get("definitions") or {}).get("subgraphs") or []
+        self.sg_defs = {str(s.get("id")): s for s in defs if isinstance(s, dict) and s.get("id")}
+        self.flat_nodes: dict[str, dict] = {}
+        self.edges: list[dict] = []
+        self.overrides: dict[str, dict] = {}
+
+    def _instance_sources(self, inst: dict, sg: dict, resolve_lk) -> dict:
+        """子图实例每个输入槽的来源：('link', 平铺节点, 槽) / ('value', 字面量) / None。"""
+        sg_inputs = [x for x in (sg.get("inputs") or []) if isinstance(x, dict)]
+        by_name = {}
+        for ii in inst.get("inputs") or []:
+            if isinstance(ii, dict) and ii.get("name") is not None and ii["name"] not in by_name:
+                by_name[ii["name"]] = ii
+        named = inst.get("widgets_values_named") if isinstance(inst.get("widgets_values_named"), dict) else {}
+        wv = inst.get("widgets_values") if isinstance(inst.get("widgets_values"), list) else []
+        sources = {}
+        widget_idx = 0
+        for idx, si in enumerate(sg_inputs):
+            name = si.get("name")
+            typ = si.get("type")
+            ii = by_name.get(name)
+            src = resolve_lk(ii["link"]) if (ii is not None and ii.get("link") is not None) else None
+            promoted = isinstance(typ, list) or typ in _SG_WIDGET_TYPES
+            if ii is not None and not ii.get("widget"):
+                promoted = False          # 只作连线的输入（如 shape 7 的可选 STRING 接口）不进控件值
+            if promoted:
+                have, val = False, None
+                if name in named:
+                    val, have = named[name], True
+                elif widget_idx < len(wv):
+                    val, have = wv[widget_idx], True
+                widget_idx += 1
+                if src is None and have:
+                    src = ("value", copy.deepcopy(val))
+            sources[idx] = src
+        return sources
+
+    def _bypass_map(self, inst: dict, sg: dict, resolve_lk) -> dict:
+        """旁路（mode 4）的子图实例：同类型输入直接传给输出。"""
+        sources = self._instance_sources(inst, sg, resolve_lk)
+        sg_inputs = [x for x in (sg.get("inputs") or []) if isinstance(x, dict)]
+        sg_outputs = [x for x in (sg.get("outputs") or []) if isinstance(x, dict)]
+        by_type = {}
+        for idx, si in enumerate(sg_inputs):
+            src = sources.get(idx)
+            if src and src[0] == "link":
+                by_type.setdefault(str(si.get("type") or ""), src)
+        out = {}
+        for k, so in enumerate(sg_outputs):
+            src = by_type.get(str(so.get("type") or ""))
+            if src:
+                out[k] = src
+        return out
+
+    def expand_graph(self, nodes_list, links_raw, prefix: str, outer_inputs) -> dict:
+        nodes = {}
+        for n in nodes_list or []:
+            if isinstance(n, dict) and n.get("id") is not None:
+                nodes[str(n.get("id"))] = n
+        links = _links_map(links_raw)
+        local_outputs: dict[str, dict] = {}
+        resolving: set[str] = set()
+        output_map: dict[int, tuple] = {}
+
+        def resolve_lk(link_id, seen=None):
+            seen = seen or set()
+            if link_id in seen:
+                return None
+            seen.add(link_id)
+            lk = links.get(link_id)
+            if not lk:
+                return None
+            oid = str(lk.get("origin_id"))
+            oslot = int(lk.get("origin_slot") or 0)
+            if oid == "-10":
+                return (outer_inputs or {}).get(oslot) if outer_inputs is not None else None
+            if oid == "-20":
+                return None
+            return ports_of(oid).get(oslot)
+
+        def ports_of(local_id):
+            local_id = str(local_id)
+            if local_id in local_outputs:
+                return local_outputs[local_id]
+            if local_id in ("-10", "-20") or local_id in resolving:
+                return {}
+            resolving.add(local_id)
+            n = nodes.get(local_id)
+            if n is None:
+                local_outputs[local_id] = {}
+                resolving.discard(local_id)
+                return {}
+            typ = str(n.get("type") or "")
+            mode = _sg_node_mode(n)
+            if typ in self.sg_defs:
+                sg = self.sg_defs[typ]
+                fid = prefix + local_id
+                if mode == 2:
+                    out = {}
+                elif mode == 4:
+                    out = self._bypass_map(n, sg, resolve_lk)
+                else:
+                    sources = self._instance_sources(n, sg, resolve_lk)
+                    out = self.expand_graph(sg.get("nodes") or [], sg.get("links") or [],
+                                            fid + "_", sources)
+                local_outputs[local_id] = out
+            else:
+                fid = prefix + local_id
+                copy_n = copy.deepcopy(n)
+                copy_n["id"] = fid
+                self.flat_nodes[fid] = copy_n
+                out = {slot: ("link", fid, slot) for slot in range(len(n.get("outputs") or []))}
+                local_outputs[local_id] = out
+            resolving.discard(local_id)
+            return local_outputs[local_id]
+
+        for local_id in list(nodes):
+            ports_of(local_id)
+
+        for lid, lk in links.items():
+            oid = str(lk.get("origin_id"))
+            oslot = int(lk.get("origin_slot") or 0)
+            tid = str(lk.get("target_id"))
+            tslot = int(lk.get("target_slot") or 0)
+            if tid == "-20":
+                src = resolve_lk(lid)
+                if src is not None and src[0] == "link":
+                    output_map[tslot] = src
+                continue
+            target = nodes.get(tid)
+            if target is None:
+                continue
+            ttype = str(target.get("type") or "")
+            if ttype in self.sg_defs:
+                continue                              # 子图实例的输入由实例展开按名字取来源
+            if oid == "-10":
+                src = (outer_inputs or {}).get(oslot)
+            else:
+                src = resolve_lk(lid)
+            if src is None:
+                continue
+            tfid = prefix + tid
+            if tfid not in self.flat_nodes:
+                continue
+            if src[0] == "link":
+                self.edges.append({"origin": src[1], "origin_slot": int(src[2]),
+                                   "target": tfid, "target_slot": tslot,
+                                   "type": lk.get("type", "")})
+            elif src[0] == "value":
+                tins = target.get("inputs") or []
+                if 0 <= tslot < len(tins) and isinstance(tins[tslot], dict):
+                    name = tins[tslot].get("name")
+                    if name:
+                        self.overrides.setdefault(tfid, {})[name] = copy.deepcopy(src[1])
+        return output_map
+
+    def run(self):
+        if not self.sg_defs:
+            return self.ui.get("nodes"), self.ui.get("links"), {}
+        self.expand_graph(self.ui.get("nodes") or [], self.ui.get("links") or [], "", None)
+        for node in self.flat_nodes.values():
+            for inp in node.get("inputs") or []:
+                if isinstance(inp, dict):
+                    inp["link"] = None
+            for out in node.get("outputs") or []:
+                if isinstance(out, dict):
+                    out["links"] = []
+        links_out = []
+        lid = 0
+        for e in self.edges:
+            tn = self.flat_nodes.get(e["target"])
+            on = self.flat_nodes.get(e["origin"])
+            if tn is None or on is None:
+                continue
+            tins = tn.get("inputs") or []
+            oouts = on.get("outputs") or []
+            ts, os_ = int(e["target_slot"]), int(e["origin_slot"])
+            if not (0 <= ts < len(tins)) or not (0 <= os_ < len(oouts)):
+                continue
+            if not isinstance(tins[ts], dict) or not isinstance(oouts[os_], dict):
+                continue
+            lid += 1
+            tins[ts]["link"] = lid
+            ol = oouts[os_].get("links")
+            if not isinstance(ol, list):
+                ol = []
+                oouts[os_]["links"] = ol
+            ol.append(lid)
+            links_out.append([lid, e["origin"], os_, e["target"], ts, e.get("type") or ""])
+        return list(self.flat_nodes.values()), links_out, self.overrides
+
+
 def ui_to_api(ui: dict, get_info) -> dict:
     """ui: 含 nodes/links 的界面工作流 dict；get_info(class_type) -> object_info 节点 schema dict。"""
     if not isinstance(ui, dict) or not isinstance(ui.get("nodes"), list):
         raise WorkflowConvertError("不是 ComfyUI 界面工作流（缺少 nodes）")
-    nodes_raw = ui.get("nodes") or []
-    nodes = {str(n.get("id")): n for n in nodes_raw if isinstance(n, dict) and n.get("id") is not None}
-    links = _links_map(ui.get("links"))
-
-    defs = (ui.get("definitions") or {})
-    sub_ids = {str(s.get("id")) for s in (defs.get("subgraphs") or []) if isinstance(s, dict) and s.get("id")}
-    if sub_ids:
-        active_sub = [n for n in nodes.values() if str(n.get("type")) in sub_ids and n.get("mode", 0) == 0]
-        if active_sub:
-            raise WorkflowConvertError(
-                "工作流包含子图（subgraph），自动转换不支持；请在 ComfyUI 里用「导出 (API)」保存后上传")
+    expander = _SubgraphExpander(ui)
+    nodes_raw, links_raw, overrides = expander.run()
+    nodes = {str(n.get("id")): n for n in nodes_raw or [] if isinstance(n, dict) and n.get("id") is not None}
+    links = _links_map(links_raw)
+    sub_ids: set[str] = set()
 
     def node_mode(n: dict) -> int:
         try:
@@ -371,25 +577,93 @@ def ui_to_api(ui: dict, get_info) -> dict:
                 inputs[name] = got[1]
             else:
                 inputs[name] = [str(got[1]), int(got[2])]
+        for oname, oval in (overrides.get(nid) or {}).items():
+            base = oname.split(".", 1)[0] if "." in str(oname) else ""
+            if oname in allowed or flexible or (base and base in autogrow):
+                inputs[oname] = _wrap_widget_value(oval) if isinstance(oval, list) else copy.deepcopy(oval)
         node_out = {"class_type": typ, "inputs": inputs}
         title = n.get("title")
         if title:
             node_out["_meta"] = {"title": str(title)[:120]}
         api[nid] = node_out
 
-    # 把 Anything Everywhere 的广播补到各节点同类型、未连接的输入上
+    # 把 Anything Everywhere 的广播补到同类型、未连接的输入上。
+    # 只补“界面节点上真实存在的输入槽位”：像 FantasticLoraLoaderMulti 的 model_2..model_5
+    # 这类只在 /object_info 里存在、界面不显示的隐藏输入不能接广播，否则可能自己连回上游成环。
+    injected: set[tuple[str, str]] = set()
     if broadcasts:
         for nid, node_out in api.items():
-            schema = schemas.get(nid) or {}
+            n = nodes.get(nid) or {}
             inputs = node_out["inputs"]
-            for name, typ, cfg, _req in _schema_inputs(schema):
-                if name in inputs or _is_widget(typ, cfg) or _is_dynamic(typ):
+            schema = schemas.get(nid) or {}
+            allowed = _all_input_names(schema)
+            inp_def = schema.get("input") or {}
+            flexible = not inp_def.get("required") and not inp_def.get("optional")
+            for inp in n.get("inputs") or []:
+                if not isinstance(inp, dict):
+                    continue
+                name = inp.get("name")
+                if not name or name in inputs:
+                    continue
+                if inp.get("link") is not None or inp.get("widget"):
+                    continue                    # 已连接或控件输入不接广播
+                if name not in allowed and not flexible:
+                    continue
+                typ = str(inp.get("type") or "")
+                if not typ or typ in ("*", "COMBO") or _is_dynamic(typ):
                     continue
                 for btype, bval in broadcasts:
                     if btype == typ:
                         inputs[name] = copy.deepcopy(bval)
+                        injected.add((nid, name))
                         break
+        # 广播注入如果成环，就把成环的注入边丢掉（ComfyUI 会报 Dependency cycle）
+        while injected:
+            cyc = _find_cycle(api)
+            if not cyc:
+                break
+            removed = False
+            for i in range(len(cyc) - 1):
+                a, b = cyc[i], cyc[i + 1]
+                for name, v in list(api[a]["inputs"].items()):
+                    if (a, name) in injected and isinstance(v, (list, tuple)) and len(v) == 2                             and str(v[0]) == b:
+                        api[a]["inputs"].pop(name, None)
+                        injected.discard((a, name))
+                        removed = True
+            if not removed:
+                break
 
     if not api:
         raise WorkflowConvertError("工作流里没有可执行的节点（可能全被静音或旁路了）")
     return api
+
+
+def _find_cycle(api: dict) -> list[str] | None:
+    """返回 API 工作流里第一条依赖环（首尾相同的节点 id 列表）；没有环返回 None。"""
+    state: dict[str, int] = {}
+
+    def visit(nid: str, path: list[str]):
+        state[nid] = 1
+        path.append(nid)
+        inputs = (api.get(nid) or {}).get("inputs") or {}
+        for v in inputs.values():
+            if isinstance(v, (list, tuple)) and len(v) == 2 and str(v[0]) in api:
+                m = str(v[0])
+                if state.get(m) == 1:
+                    if m in path:
+                        return path[path.index(m):] + [m]
+                    return [nid, m]
+                if state.get(m, 0) == 0:
+                    got = visit(m, path)
+                    if got:
+                        return got
+        path.pop()
+        state[nid] = 2
+        return None
+
+    for nid in api:
+        if state.get(nid, 0) == 0:
+            got = visit(nid, [])
+            if got:
+                return got
+    return None

@@ -195,7 +195,7 @@ async function send(text) {
     else if (ev.type === "error") { cards.appendChild(el(`<div class="err">${esc(ev.v)}</div>`)); }
   }
   function toolLine(ev) {
-    const label = { draw_image: "MOSS-Image 出图", make_ppt: "生成 PPT", save_document: "存成交付文档",
+    const label = { draw_image: "生图处理中", make_ppt: "生成 PPT", save_document: "存成交付文档",
       gpu: "显存交接", status: brandName(), progress: "出图中", strata: "对话模型" }[ev.name || ev.type] || ev.name || "状态";
     if (ev.type === "progress") { updateLine(label, ev.detail, false); return; }
     if (ev.type === "status") { updateLine(label, ev.msg, false); return; }
@@ -508,6 +508,57 @@ async function loadComfyWorkflows() {
   } catch { sel.innerHTML = '<option value="">读取 ComfyUI 工作流失败</option>'; }
 }
 
+/* ---------- ComfyUI 官方模板 ---------- */
+let wfoTimer = null;
+async function loadOfficialTemplates() {
+  const box = $("#wfoList");
+  if (!box) return;
+  const q = ($("#wfoSearch") && $("#wfoSearch").value.trim()) || "";
+  const typ = $("#wfoType") ? $("#wfoType").value : "image";
+  const lo = $("#wfoLocalOnly") ? $("#wfoLocalOnly").checked : true;
+  try {
+    const params = new URLSearchParams({ q, type: typ, local_only: lo ? "1" : "0", limit: "80" });
+    const j = await (await fetch("/api/workflows/official?" + params.toString())).json();
+    if (!j.ok) { box.innerHTML = ""; wfoMsg(j.error || "读取官方模板失败", "err"); return; }
+    const rows = j.templates || [];
+    if (!rows.length) { box.innerHTML = '<div class="mhint">没有匹配的官方模板；可以换个关键词或类型</div>'; wfoMsg("共 0 个结果", ""); return; }
+    box.innerHTML = "";
+    rows.forEach(t => {
+      const row = el(`<div class="wfrow"><div class="wfmeta"><b></b><span></span></div><div class="wfbtns"><button>使用</button></div></div>`);
+      row.querySelector("b").textContent = t.title || t.name;
+      const bits = [];
+      if (t.models && t.models.length) bits.push("模型：" + t.models.slice(0, 3).join(" / "));
+      if (t.description) bits.push(t.description);
+      if (t.tags && t.tags.length) bits.push("标签：" + t.tags.slice(0, 4).join("、"));
+      row.querySelector(".wfmeta span").textContent = bits.join(" · ");
+      row.title = t.name + (t.description ? " — " + t.description : "");
+      row.querySelector("button").onclick = () => importOfficial(t, row);
+      box.appendChild(row);
+    });
+    const shown = rows.length, total = j.total || shown;
+    wfoMsg(`共 ${total} 个结果` + (total > shown ? `，显示前 ${shown} 个（输入关键词缩小范围）` : ""), "");
+  } catch (e) { box.innerHTML = ""; wfoMsg("读取官方模板失败：" + (e.message || e), "err"); }
+}
+function wfoMsg(text, cls) {
+  const m = $("#wfoMsg");
+  if (!m) return;
+  m.textContent = text || "";
+  m.className = "wfmsg" + (cls ? " " + cls : "");
+}
+async function importOfficial(t, row) {
+  const btn = row.querySelector("button");
+  if (btn) { btn.disabled = true; btn.textContent = "转换中…"; }
+  wfoMsg(`正在转换官方模板《${t.title || t.name}》…`);
+  try {
+    const j = await postWf("/api/workflows/official/import", { name: t.name });
+    if (!j.ok) { wfoMsg("导入失败：" + (j.error || "未知错误"), "err"); return; }
+    const extra = (j.models && j.models.length) ? `（所需模型：${j.models.join("、")}）` : "";
+    wfoMsg(`已切换使用官方模板《${j.title || j.name}》${extra}`, "ok");
+    loadWorkflows();
+  } catch (e) { wfoMsg("导入失败：" + (e.message || e), "err"); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = "使用"; } }
+}
+
 /* ---------- 设置（Strata / ComfyUI 目录） ---------- */
 let setupInfo = null;
 function setupPayload() {
@@ -695,9 +746,12 @@ addEventListener("drop", e => { e.preventDefault(); if (e.dataTransfer.files.len
 $("#wfBtn").onclick = () => {
   const p = $("#wfPanel"), on = !p.classList.contains("on");
   p.classList.toggle("on", on);
-  if (on) { $("#capPanel").classList.remove("on"); wfMsg(""); loadWorkflows(); loadComfyWorkflows(); }
+  if (on) { $("#capPanel").classList.remove("on"); wfMsg(""); wfoMsg(""); loadWorkflows(); loadComfyWorkflows(); loadOfficialTemplates(); }
 };
 $("#wfClose").onclick = () => $("#wfPanel").classList.remove("on");
+$("#wfoSearch").addEventListener("input", () => { clearTimeout(wfoTimer); wfoTimer = setTimeout(loadOfficialTemplates, 250); });
+$("#wfoType").onchange = () => loadOfficialTemplates();
+$("#wfoLocalOnly").onchange = () => loadOfficialTemplates();
 $("#wfOpenDir").onclick = async () => {
   const j = await postWf("/api/workflows/open", {});
   if (!j.ok) wfMsg("打开目录失败：" + (j.error || "未知错误"), "err");

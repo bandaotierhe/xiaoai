@@ -67,6 +67,24 @@
             <button id="wfOpenDir">打开工作流目录</button>
           </div>
           <div class="wfmsg" id="wfMsg"></div>
+
+          <div class="wfofficial">
+            <div class="wfohead"><b>ComfyUI 官方模板</b><span>ComfyUI 内置的官方工作流（Krea、Z-Image、MOSS、Qwen Image 等）；点「使用」自动转换并切换</span></div>
+            <div class="wfoctrl">
+              <input id="wfoSearch" placeholder="搜索：名称 / 模型 / 标签，如 文生图、Krea、Qwen">
+              <select id="wfoType">
+                <option value="image">图像</option>
+                <option value="video">视频</option>
+                <option value="3d">3D</option>
+                <option value="audio">音频</option>
+                <option value="llm">LLM</option>
+                <option value="">全部类型</option>
+              </select>
+              <label class="wfochk"><input type="checkbox" id="wfoLocalOnly" checked> 只看本地开源</label>
+            </div>
+            <div class="wfolist" id="wfoList"></div>
+            <div class="wfmsg" id="wfoMsg"></div>
+          </div>
         </div>
 
         <footer>

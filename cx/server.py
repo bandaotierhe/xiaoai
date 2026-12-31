@@ -348,6 +348,16 @@ def make_handler(app: App):
                 return self._json(200, app.comfy.workflows.list())
             if path == "/api/workflows/comfy":
                 return self._json(200, app.comfy.workflows.list_comfy())
+            if path == "/api/workflows/official":
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                q = (qs.get("q") or [""])[0]
+                typ = (qs.get("type") or ["image"])[0]
+                local_only = (qs.get("local_only") or ["1"])[0].lower() not in ("0", "false", "no")
+                try:
+                    limit = int((qs.get("limit") or ["60"])[0])
+                except ValueError:
+                    limit = 60
+                return self._json(200, app.comfy.workflows.official(q, typ, local_only, limit))
             m = re.fullmatch(r"/api/session/([\w.-]+)/files", path)
             if m:
                 return self._json(200, session_files(app, m.group(1)))
@@ -394,6 +404,11 @@ def make_handler(app: App):
                 if self.client_address[0] not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
                     return self._json(403, {"ok": False, "error": "只能在运行小艾的这台电脑上弹出目录选择框"})
                 return self._json(200, app.pick_folder(str(body.get("title") or "选择目录")))
+            if path == "/api/workflows/official/import":
+                try:
+                    return self._json(200, app.comfy.workflows.import_official(str(body.get("name") or "")))
+                except Exception as e:                           # noqa: BLE001
+                    return self._json(200, {"ok": False, "error": str(e)[:500]})
             if path in ("/api/workflows/select", "/api/workflows/upload", "/api/workflows/import",
                         "/api/workflows/delete"):
                 return self._workflow_action(path.rsplit("/", 1)[-1], body)

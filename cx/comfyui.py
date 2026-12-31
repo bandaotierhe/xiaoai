@@ -435,8 +435,10 @@ class ComfyUI:
 
 
 def _collect_images(outputs: dict) -> list:
+    """收集本次执行产出的图片；优先取正式保存的（type=output），预览临时图（temp）排后面。"""
     out = []
     for node in outputs.values():
         for img in node.get("images", []) or []:
             out.append(img)
+    out.sort(key=lambda im: 0 if str((im or {}).get("type") or "output") == "output" else 1)
     return out

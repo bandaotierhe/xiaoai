@@ -2,7 +2,8 @@
 
 支持两种来源：
   - API 格式（ComfyUI 菜单「导出 (API)」得到的 {节点id: {class_type, inputs}}），直接使用；
-  - ComfyUI 界面工作流（nodes/links），借 /object_info 自动转成 API 格式（复杂子图会提示改用 API 导出）。
+  - ComfyUI 界面工作流（nodes/links），借 /object_info 自动转成 API 格式（子图会先展开）；
+  - ComfyUI 官方内置模板（comfyui_workflow_templates_json），可在界面里搜索并一键导入。
 
 自定义工作流的参数注入靠自动识别（正向/负面提示词节点、Empty*Latent 尺寸节点、seed），
 也支持占位符：${prompt} ${negative} ${width} ${height} ${seed} ${steps} ${cfg}。
@@ -32,6 +33,48 @@ def _safe_name(name: str) -> str:
     if not base.lower().endswith(".json"):
         base += ".json"
     return base[:120]
+
+
+def _official_template_dirs(comfy) -> tuple[Path | None, Path | None]:
+    """定位 ComfyUI 安装的官方模板包（comfyui_workflow_templates_json/templates）。"""
+    roots: list[Path] = []
+    py = getattr(comfy, "python", None)
+    if py:
+        p = Path(py)
+        roots += [p.parent / "Lib" / "site-packages", p.parent / "lib" / "site-packages",
+                  p.parent.parent / "Lib" / "site-packages", p.parent.parent / "lib" / "site-packages"]
+    main = getattr(comfy, "main", None)
+    if main:
+        m = Path(main)
+        for base in (m.parent, m.parent.parent, m.parent.parent.parent):
+            roots += [base / "python_embeded" / "Lib" / "site-packages",
+                      base / "Lib" / "site-packages", base / "lib" / "site-packages",
+                      base / ".venv" / "Lib" / "site-packages"]
+    seen: set[str] = set()
+    for root in roots:
+        try:
+            key = str(root.resolve()).lower()
+        except OSError:
+            key = str(root).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        tdir = root / "comfyui_workflow_templates_json" / "templates"
+        if tdir.is_dir() and ((tdir / "index.zh.json").is_file() or (tdir / "index.json").is_file()):
+            return tdir, root
+    return None, None
+
+
+def _official_index(tdir: Path) -> list:
+    for fn in ("index.zh.json", "index.json"):
+        p = tdir / fn
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                return []
+            return data if isinstance(data, list) else []
+    return []
 
 
 class WorkflowStore:
@@ -238,6 +281,117 @@ class WorkflowStore:
             self._set_active(BUILTIN)
         return {"ok": True, "deleted": p.name}
 
+    # ---------- ComfyUI 官方内置模板 ----------
+    def _official_rows(self) -> tuple[Path | None, list[dict]]:
+        tdir, _root = _official_template_dirs(self.comfy)
+        if tdir is None:
+            return None, []
+        try:
+            if (tdir / "index.zh.json").is_file():
+                mt = (tdir / "index.zh.json").stat().st_mtime
+            else:
+                mt = (tdir / "index.json").stat().st_mtime
+        except OSError:
+            mt = 0
+        cache = getattr(self, "_official_cache", None)
+        if cache and cache[0] == str(tdir) and cache[1] == mt:
+            return tdir, cache[2]
+        rows: list[dict] = []
+        for mod in _official_index(tdir):
+            if not isinstance(mod, dict):
+                continue
+            cat = str(mod.get("title") or mod.get("category") or "")
+            mtype = str(mod.get("type") or "")
+            module = str(mod.get("moduleName") or "")
+            for t in mod.get("templates") or []:
+                if not isinstance(t, dict):
+                    continue
+                nm = str(t.get("name") or "").strip()
+                if not nm or not (tdir / f"{nm}.json").is_file():
+                    continue
+                tags = [str(x) for x in (t.get("tags") or []) if x is not None]
+                models = [str(x) for x in (t.get("models") or []) if x is not None]
+                api = (nm.lower().startswith("api_")
+                       or any(x.strip().lower() == "api" for x in tags)
+                       or t.get("openSource") is False)
+                rows.append({
+                    "name": nm, "title": str(t.get("title") or nm),
+                    "description": str(t.get("description") or ""),
+                    "tags": tags, "models": models,
+                    "type": mtype, "category": cat, "module": module,
+                    "api": bool(api),
+                    "open_source": t.get("openSource"),
+                })
+        self._official_cache = (str(tdir), mt, rows)
+        return tdir, rows
+
+    def official(self, query: str = "", type_: str = "", local_only: bool = True, limit: int = 60) -> dict:
+        """列出 ComfyUI 官方内置工作流模板（来自 comfyui_workflow_templates_json 的本地索引）。"""
+        tdir, rows = self._official_rows()
+        if tdir is None:
+            return {"ok": False, "error": "没找到 ComfyUI 官方模板包（comfyui_workflow_templates_json）",
+                    "templates": [], "total": 0}
+        q = str(query or "").strip().lower()
+        tt = str(type_ or "").strip().lower()
+        out = []
+        for r in rows:
+            if tt and str(r.get("type") or "").lower() != tt:
+                continue
+            if local_only and r.get("api"):
+                continue
+            if q:
+                hay = " ".join([r.get("name", ""), r.get("title", ""), r.get("description", ""),
+                                " ".join(r.get("tags") or []), " ".join(r.get("models") or []),
+                                r.get("category", "")]).lower()
+                if q not in hay:
+                    continue
+            out.append(r)
+        total = len(out)
+        limit = max(1, min(int(limit or 60), 200))
+        return {"ok": True, "total": total, "templates": out[:limit], "dir": str(tdir),
+                "source": "comfyui_workflow_templates_json"}
+
+    def import_official(self, name: str) -> dict:
+        """把某个 ComfyUI 官方模板转成 API 工作流存进 workflows/ 并切换为当前使用。"""
+        nm = str(name or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", nm) or nm.startswith("."):
+            raise WorkflowError("官方模板名不合法")
+        tdir, rows = self._official_rows()
+        if tdir is None:
+            raise WorkflowError("没找到 ComfyUI 官方模板包（comfyui_workflow_templates_json）")
+        src = tdir / f"{nm}.json"
+        if not src.is_file():
+            raise WorkflowError("找不到这个官方模板文件")
+        meta = next((r for r in rows if r["name"] == nm), {}) or {}
+        try:
+            obj = self._read_json(src)
+        except Exception as e:                                       # noqa: BLE001
+            raise WorkflowError(f"读取官方模板失败：{e}") from None
+        kind = self._kind(obj)
+        if kind == "invalid":
+            raise WorkflowError("这个官方模板文件不是有效的 ComfyUI 工作流")
+        if not self.comfy.alive():
+            if not self.st.get("comfyui.autostart", True):
+                raise WorkflowError("ComfyUI 未运行：导入官方模板需要先启动 ComfyUI（要读节点定义把界面工作流转成 API）")
+            r = self.comfy.start()
+            if not r.get("alive"):
+                raise WorkflowError("ComfyUI 没启动起来，暂时无法转换官方模板")
+        try:
+            api_wf = self._convert_ui(obj) if kind == "ui" else unwrap_workflow(obj)
+        except WorkflowError:
+            raise
+        except Exception as e:                                       # noqa: BLE001
+            raise WorkflowError(f"官方模板转换失败：{str(e)[:300]}") from None
+        title = str(meta.get("title") or nm).strip() or nm
+        filename = _safe_name("官方-" + title[:70])
+        d = self._ensure_dir()
+        out = d / filename
+        out.write_text(json.dumps(api_wf, ensure_ascii=False, indent=1), encoding="utf-8")
+        wid = self._id_for_file(out)
+        self._set_active(wid)
+        return {"ok": True, "id": wid, "name": out.stem, "from": src.name,
+                "title": title, "models": meta.get("models") or [], "api": bool(meta.get("api"))}
+
     # ---------- 加载并生成可提交的 API 工作流 ----------
     def load_active(self) -> tuple[dict, str] | None:
         """内置返回 None；否则返回 (API 格式 workflow dict, 名称)。"""
@@ -305,8 +459,18 @@ class WorkflowStore:
             wf[fallback[0]]["inputs"][fallback[1]] = prompt
 
         if negative is not None:
-            neg_targets = _find_text_targets(wf, "negative")
-            for nid, key in neg_targets:
+            # 负向链路的终点如果和正向是同一个文本节点（比如负向只是 ConditioningZeroOut(正向)），
+            # 不能把用户传的 negative 写进去覆盖正向提示词，直接跳过。
+            pos_ids = {nid for nid, _key in (pos_targets or [])}
+            pos_pairs = set(pos_targets or [])
+            if not pos_targets and not used["prompt"]:
+                fb = _fallback_text_target(wf, prefer=("clip", "textencode", "prompt"))
+                if fb:
+                    pos_ids.add(fb[0])
+                    pos_pairs.add(fb)
+            for nid, key in _find_text_targets(wf, "negative"):
+                if nid in pos_ids or (nid, key) in pos_pairs:
+                    continue
                 wf[nid]["inputs"][key] = str(negative)
 
         # 画幅：覆盖 Empty*Latent* 的 width/height
@@ -362,13 +526,15 @@ def _all_strings(wf: dict) -> list[str]:
 
 
 def _is_prompt_key(key: str) -> bool:
-    """这条连线是否可能传递提示词文本（跳过 system_prompt / negative 等旁支）。"""
+    """这条连线是否可能传递提示词文本（跳过 system_prompt / negative 与结构性连线）。
+
+    conditioning / conditioning_* 这类包装输入要允许穿过（例如 ConditioningKrea2Rebalance、
+    ConditioningZeroOut），最终才能走到真正的 CLIPTextEncode / 文本节点。
+    """
     k = str(key or "").lower()
-    if "system" in k or k in ("negative", "neg_prompt", "negative_prompt"):
+    if "system" in k or "negative" in k or k.startswith("neg_"):
         return False
-    if k in ("text", "prompt", "value", "string", "source", "on_false", "on_true"):
-        return True
-    return k.startswith("any_")            # rgthree Any Switch 的 any_01 / any_02 ...
+    return k not in _EXCLUDE_LINK_KEYS
 
 
 def _find_text_targets(wf: dict, field: str) -> list[tuple[str, str]]:
@@ -400,6 +566,9 @@ def _find_text_targets(wf: dict, field: str) -> list[tuple[str, str]]:
         if not isinstance(inputs, dict):
             return
         ct = str(node.get("class_type") or "").lower()
+        title = str(node.get("title") or ((node.get("_meta") or {}).get("title") or "")).lower()
+        if any(tag in title for tag in ("system", "系统", "negative", "负面", "反向提示", "负向提示")):
+            return                                 # 系统提示词 / 负向提示词节点不能被当成正向提示词目标
         primitive = any(tag in ct for tag in ("primitive", "string", "text")) and "encode" not in ct
         for key in ("text", "prompt"):
             if isinstance(inputs.get(key), str):
